@@ -1,6 +1,6 @@
 import type { NostrEvent } from '@nostrify/nostrify';
 import { BLOSSOM_ORIGIN } from '@/hooks/useUploadFile';
-import { cleanSTL, MAX_BYTES, type Model } from './model';
+import { cleanSTL, parseSTL, MAX_BYTES, type Model } from './model';
 import { readModel } from './readModel';
 
 function hex(bytes: Uint8Array) {
@@ -34,6 +34,8 @@ function checkURL(url: string, digest: string) {
 
 export async function uploadModel(model: Model, upload: (file: File) => Promise<string[][]>) {
   const plain = cleanSTL(model);
+  // Float32 re-centring or rotation can collapse tiny faces. Check the bytes readers receive.
+  parseSTL(plain);
   const key = crypto.getRandomValues(new Uint8Array(32));
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const secret = await crypto.subtle.importKey('raw', key, 'AES-GCM', false, ['encrypt']);

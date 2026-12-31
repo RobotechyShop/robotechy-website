@@ -117,3 +117,14 @@ it('includes a validated backup email only inside a submitted signed-in quote', 
   expect(nip59.unwrapEvent(envelopes[0], isaac.key).content).toContain(details.email);
   expect(JSON.stringify(envelopes)).not.toContain(details.email);
 });
+it('falls back to shop relays for an unusable inbox list', async () => {
+  const { inboxRelays } = await import('../dmInbox');
+  const { SHOP_RELAYS } = await import('../shopRelays');
+  const list = await isaac.signer.signEvent({
+    kind: 10050,
+    created_at: 1,
+    tags: [['relay', 'wss://']],
+    content: '',
+  });
+  expect(inboxRelays([list], isaac.pubkey)).toEqual(SHOP_RELAYS);
+});
