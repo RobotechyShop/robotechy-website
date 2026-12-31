@@ -925,6 +925,15 @@ export function DMProvider({ children, config }: DMProviderProps) {
   // Process NIP-17 Gift Wrap
   const processNIP17GiftWrap = useCallback(
     async (event: NostrEvent): Promise<NIP17ProcessingResult> => {
+      // Application records are queried and verified separately. They must
+      // never enter the chat cache or trigger signer prompts on inbox sync.
+      if (event.tags.some(([k, v]) => k === 'k' && v === '30078')) {
+        return {
+          processedMessage: { ...event, content: '', decryptedContent: '', ignored: true },
+          conversationPartner: event.pubkey,
+          sealEvent: event,
+        };
+      }
       if (!user?.signer?.nip44) {
         return {
           processedMessage: {

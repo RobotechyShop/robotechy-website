@@ -4,6 +4,7 @@ import { NSecSigner, type NostrEvent, type NPool } from '@nostrify/nostrify';
 import { generateSecretKey, getPublicKey, nip19, nip59, verifyEvent } from 'nostr-tools';
 import { defaultFilament } from './estimate';
 import { cleanSTL, parseSTL, rotate } from './model';
+import { readProjects, shareProject } from './projects';
 import { prepareRequest } from './request';
 import { fetchModel } from './attachment';
 
@@ -116,4 +117,95 @@ it('includes a validated backup email only inside a submitted signed-in quote', 
   )();
   expect(nip59.unwrapEvent(envelopes[0], isaac.key).content).toContain(details.email);
   expect(JSON.stringify(envelopes)).not.toContain(details.email);
+});
+describe('encrypted cross-device projects', () => {
+  const draft = { ...project, id: crypto.randomUUID() };
+  const relayPool = {
+    event: publish,
+    relay: () => ({
+      async *req() {
+        for (const envelope of envelopes) yield ['EVENT', 'test', envelope];
+        yield ['EOSE', 'test'];
+      },
+    }),
+  } as unknown as NPool;
+  const load = (user: typeof alice) => readProjects(relayPool, user, new AbortController().signal);
+  it('opens from a second signer and from the shop without a chat message or exposed metadata', async () => {
+    await shareProject(relayPool, alice, draft, upload);
+    expect(envelopes).toHaveLength(2);
+    expect(
+      envelopes.map(
+        (e) => nip59.unwrapEvent(e, e.tags[0][1] === isaac.pubkey ? isaac.key : alice.key).kind
+      )
+    ).toEqual([30078, 30078]);
+    for (const value of [draft.name, draft.id, draft.filename, draft.notes, 'blossom'])
+      expect(JSON.stringify(envelopes)).not.toContain(value);
+    const fresh = { ...alice, signer: new NSecSigner(alice.key) };
+    const customer = (await load(fresh)).folders.get(alice.pubkey)!;
+    expect(customer).toHaveLength(1);
+    expect(customer[0]).toMatchObject({
+      name: draft.name,
+      notes: draft.notes,
+      infill: 30,
+      type: 'Draft',
+    });
+    expect((await load(isaac)).folders.get(alice.pubkey)).toEqual(customer);
+    expect((await load(identity())).folders.size).toBe(0);
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(encrypted))
+    );
+    expect((await fetchModel(customer[0].file!)).dimensions).toEqual(model.dimensions);
+  });
+  it('separates revisions, owner designs and customer drafts and rejects impersonation', async () => {
+    const other = identity();
+    await shareProject(relayPool, isaac, draft, upload, alice.pubkey);
+    await shareProject(relayPool, isaac, draft, upload);
+    expect((await load(alice)).folders.get(alice.pubkey)?.[0].type).toBe('From Isaac');
+    expect((await load(isaac)).folders.size).toBe(2);
+    expect((await load(other)).folders.size).toBe(0);
+    await expect(shareProject(relayPool, alice, draft, upload, other.pubkey)).rejects.toThrow();
+    await expect(
+      shareProject(relayPool, { ...alice, signer: other.signer }, draft, upload)
+    ).rejects.toThrow();
+  });
+  it('breaks timestamp ties deterministically and handles partial delivery', async () => {
+    const brief = { ...draft, model: undefined };
+    const now = vi.spyOn(Date, 'now').mockReturnValue(Date.now());
+    try {
+      await shareProject(relayPool, alice, brief, upload);
+      await shareProject(relayPool, alice, { ...brief, name: 'Changed' }, upload);
+      const first = (await load(alice)).folders.get(alice.pubkey);
+      expect(first).toHaveLength(1);
+      envelopes.reverse();
+      expect((await load(alice)).folders.get(alice.pubkey)).toEqual(first);
+      publish.mockResolvedValueOnce(undefined).mockRejectedValueOnce(Error('offline'));
+      await expect(shareProject(relayPool, alice, brief, upload)).rejects.toThrow();
+    } finally {
+      now.mockRestore();
+    }
+  });
+  it('rejects tampered envelopes and reports unavailable relays', async () => {
+    await shareProject(relayPool, alice, draft, upload);
+    const event = envelopes[0];
+    envelopes.splice(
+      0,
+      envelopes.length,
+      JSON.parse(JSON.stringify({ ...event, content: event.content + 'x' }))
+    );
+    expect((await load(alice)).folders.size).toBe(0);
+    await expect(
+      readProjects(
+        {
+          relay: () => ({
+            async *req() {
+              yield ['CLOSED'];
+            },
+          }),
+        } as unknown as NPool,
+        alice,
+        new AbortController().signal
+      )
+    ).rejects.toThrow();
+  });
 });

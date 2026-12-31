@@ -50,6 +50,20 @@ const PrivacyPolicy = () => {
             </li>
           </ul>
 
+          <h3 className="text-xl font-semibold mt-6 mb-3">Custom print projects</h3>
+          <p>
+            Unsaved work stays in this tab. When you save, you share your name for the project,
+            notes, settings and design with RobotechyShop. Isaac can download it or send a revision.
+            Sign in with the same Nostr account to reopen it on another device. We encrypt files
+            before uploading to Blossom and store encrypted project records on Nostr relays. Relays
+            can see recipient keys and timing. Older copies may remain and we cannot guarantee
+            availability. Keep your own backup.
+          </p>
+          <p>
+            Submitting a print request separately sends an encrypted message to the shop. Guests
+            must supply a reply email. Signed-in customers may add one. This email field is excluded
+            from saved projects.
+          </p>
           <h3 className="text-xl font-semibold mt-6 mb-3">Order Information</h3>
           <ul className="list-disc pl-6 space-y-2">
             <li>
