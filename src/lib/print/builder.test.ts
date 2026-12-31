@@ -176,13 +176,64 @@ describe('encrypted cross-device projects', () => {
     const now = vi.spyOn(Date, 'now').mockReturnValue(Date.now());
     try {
       await shareProject(relayPool, alice, brief, upload);
+      // Same inner event in two different outer envelopes is one version.
+      await shareProject(relayPool, alice, brief, upload);
       await shareProject(relayPool, alice, { ...brief, name: 'Changed' }, upload);
       const first = (await load(alice)).folders.get(alice.pubkey);
       expect(first).toHaveLength(1);
+      expect(first![0].previous).toHaveLength(1);
+      expect(first![0].id < first![0].previous![0].id).toBe(true);
       envelopes.reverse();
       expect((await load(alice)).folders.get(alice.pubkey)).toEqual(first);
       publish.mockResolvedValueOnce(undefined).mockRejectedValueOnce(Error('offline'));
       await expect(shareProject(relayPool, alice, brief, upload)).rejects.toThrow();
+    } finally {
+      now.mockRestore();
+    }
+  });
+  it('keeps each customer’s history across authors, including older downloadable files', async () => {
+    const bob = identity();
+    const time = Date.now();
+    const now = vi.spyOn(Date, 'now').mockReturnValue(time);
+    try {
+      await shareProject(relayPool, alice, draft, upload);
+      const brief = { ...draft, model: undefined };
+      await shareProject(relayPool, bob, { ...brief, name: 'Same UUID, other customer' }, upload);
+      now.mockReturnValue(time + 1);
+      await shareProject(relayPool, isaac, { ...brief, name: 'Revision' }, upload, alice.pubkey);
+      expect((await load(alice)).folders.get(alice.pubkey)?.[0].type).toBe('From Isaac');
+      now.mockReturnValue(time + 2);
+      await shareProject(relayPool, alice, { ...brief, name: 'Final' }, upload);
+      await shareProject(
+        relayPool,
+        alice,
+        { ...brief, id: crypto.randomUUID(), name: 'Independent copy' },
+        upload
+      );
+      envelopes.reverse();
+      const shop = (await load(isaac)).folders;
+      const own = (await load(alice)).folders;
+      expect(own.size).toBe(1);
+      expect(shop.get(bob.pubkey)).toMatchObject([
+        { name: 'Same UUID, other customer', previous: [] },
+      ]);
+      for (const folders of [shop, own]) {
+        const items = folders.get(alice.pubkey)!;
+        expect(items).toHaveLength(2);
+        const current = items.find((item) => item.projectId === draft.id)!;
+        expect(current).toMatchObject({
+          name: 'Final',
+          previous: [
+            { name: 'Revision', type: folders === shop ? 'Sent to customer' : 'From Isaac' },
+            { name: draft.name, type: 'Draft' },
+          ],
+        });
+        vi.stubGlobal(
+          'fetch',
+          vi.fn(async () => new Response(encrypted))
+        );
+        expect((await fetchModel(current.previous![1].file!)).dimensions).toEqual(model.dimensions);
+      }
     } finally {
       now.mockRestore();
     }

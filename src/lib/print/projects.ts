@@ -170,7 +170,7 @@ async function unwrap(user: Account, event: NostrEvent) {
           : 'From Isaac',
     file: data.content ? { ...data, sig: '' } : undefined,
   };
-  return { item, customer, key: [data.pubkey, recipient, id].join(':') };
+  return { item, customer, key: [customer, id].join(':') };
 }
 
 export async function readProjects(pool: NPool, user: Account, signal: AbortSignal) {
@@ -220,28 +220,32 @@ export async function readProjects(pool: NPool, user: Account, signal: AbortSign
   );
   signal.throwIfAborted();
   if (!complete && !events.size) throw Error('No project relay responded');
-  const latest = new Map<string, NonNullable<Awaited<ReturnType<typeof unwrap>>>>();
+  // Each side can publish revisions. Group only after verifying the author and
+  // recipient, and deduplicate rewrapped copies by the inner record hash.
+  const groups = new Map<string, { customer: string; versions: Map<string, SharedPrint> }>();
   let skipped = false;
   for (const event of events.values()) {
     signal.throwIfAborted();
     try {
       const row = await unwrap(user, event);
       if (!row) continue;
-      const prev = latest.get(row.key)?.item;
-      if (
-        !prev ||
-        prev.date < row.item.date ||
-        (prev.date === row.item.date && row.item.id < prev.id)
-      )
-        latest.set(row.key, row);
+      const group = groups.get(row.key) ?? {
+        customer: row.customer,
+        versions: new Map<string, SharedPrint>(),
+      };
+      group.versions.set(row.item.id, row.item);
+      groups.set(row.key, group);
     } catch {
       skipped = true;
     }
   }
   const folders = new Map<string, SharedPrint[]>();
-  for (const { item, customer } of latest.values()) {
+  for (const { versions, customer } of groups.values()) {
+    const [latest, ...previous] = [...versions.values()].sort(
+      (a, b) => b.date - a.date || a.id.localeCompare(b.id)
+    );
     const items = folders.get(customer) ?? [];
-    items.push(item);
+    items.push({ ...latest, previous });
     folders.set(customer, items);
   }
   return { folders, partial: skipped || complete < SHOP_RELAYS.length };
