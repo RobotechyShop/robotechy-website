@@ -32,6 +32,7 @@ function SendProject({ customer, latest }: { customer: string; latest?: SharedPr
   const { mutateAsync: upload } = useUploadFile({ ephemeral: true });
   const client = useQueryClient();
   const [file, setFile] = useState<File>();
+  const [projectId, setProjectId] = useState(() => crypto.randomUUID());
   const [name, setName] = useState('');
   const [notes, setNotes] = useState('');
   const [filament, setFilament] = useState(latest?.filament ?? defaultFilament);
@@ -57,7 +58,7 @@ function SendProject({ customer, latest }: { customer: string; latest?: SharedPr
             nostr,
             user,
             {
-              id: crypto.randomUUID(),
+              id: projectId,
               name: name.trim(),
               filename: file.name,
               model,
@@ -95,6 +96,7 @@ function SendProject({ customer, latest }: { customer: string; latest?: SharedPr
             onChange={(e) => {
               const next = e.target.files?.[0];
               setFile(next);
+              setProjectId(crypto.randomUUID());
               setSent('');
               setError('');
               setName(next?.name.replace(/\.stl$/i, '').slice(0, 80) ?? '');
