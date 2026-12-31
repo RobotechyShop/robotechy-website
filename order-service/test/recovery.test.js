@@ -241,7 +241,11 @@ test('held orders recover as one cancellation without storing pricing or deliver
     address: 'SECRET-ADDRESS',
   });
   const deps = { store, pending, isLightningHealthy: () => false };
-  await handleOrder(order, client, deps);
+  // Once reserved on disk, the poller can safely acknowledge this wrap. The
+  // journal handles recovery even if the relay forgets it before restart.
+  const batch = new InboxBatch(store);
+  await batch.run([{ id: 'outage-wrap' }], () => handleOrder(order, client, deps));
+  assert.ok(store.wraps.has('outage-wrap'));
   const held = pending.get('held');
   await handleOrder(order, client, deps);
   assert.equal(pending.get('held'), held);
@@ -252,6 +256,7 @@ test('held orders recover as one cancellation without storing pricing or deliver
   assert.deepEqual(persisted.actions.held, { state: 'received', buyerPubkey: buyer });
   assert.doesNotMatch(JSON.stringify(persisted), /SECRET-ADDRESS|countryCode|shippingRef|items/);
   const after = restore();
+  await new InboxBatch(after).run([{ id: 'outage-wrap' }], () => assert.fail('replayed wrap'));
   await retryDeliveries(client, after);
   await handleOrder(order, client, { store: after });
   await retryDeliveries(client, restore());
