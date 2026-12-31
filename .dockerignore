@@ -40,3 +40,14 @@ src/test/
 CLAUDE.md
 AGENTS.md
 .mcp.json
+
+# Never send runtime state or private inputs to the builder.
+.codex-attachments/
+**/.env*
+**/data/
+**/*.secret
+**/secrets/
+**/.processed.json*
+order-service/index.js
+order-service/lib/shopSigner.js
+order-service/lib/nostr.js

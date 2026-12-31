@@ -31,7 +31,8 @@ import { resolve } from 'path';
 import { pathToFileURL } from 'url';
 import { config } from './lib/config.js';
 import { isIgnorableRelayError } from './lib/relayErrors.js';
-import { NostrClient, decodeNsec } from './lib/nostr.js';
+import { loadShopSigner, deadline } from './lib/shopSigner.js';
+import { NostrClient } from './lib/nostr.js';
 import { ProcessedStore } from './lib/processedStore.js';
 import { generateInvoice } from './lib/lightning.js';
 import { startHealthMonitor } from './lib/lightningHealth.js';
@@ -340,7 +341,7 @@ async function processOrder(
   try {
     // Generate the Lightning invoice for the SERVER-computed amount.
     console.log('[Order] Generating invoice');
-    const generated = await genInvoice(config.lightningAddress, amount, order.orderId);
+    const generated = await genInvoice(config.lightningAddress, amount);
     invoice = generated.invoice;
 
     // Bind the invoice to the order: its payment hash is what a receipt's
@@ -363,6 +364,7 @@ async function processOrder(
       amountSats: amount,
       buyerPubkey: order.buyerPubkey,
       verifyUrl: generated.verify,
+      deliveryPending: true,
     });
   } catch {
     console.error(`[Order] Invoice failed: ${invoiceStage}`);
@@ -379,6 +381,17 @@ async function processOrder(
     return;
   }
 
+  await deliverInvoice(nostrClient, store, order.orderId, { buyerPubkey: order.buyerPubkey, amountSats: amount, invoice });
+}
+
+// Persist the pending flag with the invoice before contacting the signer.
+// Retry the original invoice on recovery, never create a replacement.
+const delivering = new Set();
+async function deliverInvoice(nostrClient, store, orderId, record) {
+  if (delivering.has(orderId)) return;
+  delivering.add(orderId);
+  const { amountSats: amount, invoice, buyerPubkey } = record;
+  const order = { orderId, buyerPubkey };
   try {
     // Build the Kind 16 Type 2 payment request rumor and gift-wrap it to the buyer.
     // The structured invoice data lives in the rumor tags; we fold a human-readable
@@ -393,8 +406,10 @@ async function processOrder(
     paymentRequestRumor.content = formatInvoiceNote(order.orderId, amount);
 
     console.log(`[Order] Sending gift-wrapped payment request to buyer...`);
-    await nostrClient.sendGiftWrap(order.buyerPubkey, paymentRequestRumor);
-
+    if (!record.cardDelivered) {
+      await nostrClient.sendGiftWrap(order.buyerPubkey, paymentRequestRumor);
+      store.markCardDelivered?.(orderId);
+    }
     // ALSO deliver the SAME invoice as a gift-wrapped NIP-17 kind-14 chat note.
     // Generic NIP-17 clients (0xchat, Amethyst DM view) can't render the kind-16
     // order card, so they'd never show the invoice; the kind-14 fallback makes the
@@ -414,9 +429,12 @@ async function processOrder(
     console.log(`[Order] Sending gift-wrapped kind-14 invoice note to buyer...`);
     await nostrClient.sendGiftWrap(order.buyerPubkey, invoiceChatRumor);
 
+    store.markDelivered?.(orderId);
     console.log('[Order] Payment request sent');
   } catch {
-    console.error('[Order] Failed to send payment request');
+    console.error('[Order] Payment message delivery incomplete');
+  } finally {
+    delivering.delete(orderId);
   }
 }
 
@@ -532,53 +550,48 @@ export async function handlePaymentReceipt(
   }
 }
 
-/**
- * Main entry point
- */
+// Do not ask the buyer to pay an old invoice. Alert the operator instead.
+export async function retryDeliveries(client, store = processedStore) {
+  for (const [id, record] of store.invoices) {
+    if (!record.deliveryPending || record.paidAt) continue;
+    if (Date.now() / 1000 - record.createdAt >= 900) {
+      console.error('[Order] Invoice delivery window elapsed. Review unpaid orders.');
+      store.markDeliveryExpired?.(id);
+      continue;
+    }
+    await deliverInvoice(client, store, id, record);
+  }
+}
+
 async function main() {
   console.log('='.repeat(50));
   console.log('Robotechy Order Processing Service');
   console.log('='.repeat(50));
 
-  // Check the Lightning Address, but never exit over it: a Lightning backend
-  // outage (or a missing address) must not take the order service — and with
-  // it the whole website container — down. Instead keep probing, publish
-  // payments-status.json for the storefront, hold orders while unavailable and
-  // retry them on recovery.
-  let nostrClient = null;
-  console.log(
-    `\n[Startup] Checking Lightning Address: ${config.lightningAddress || '(not configured)'}`
-  );
+  writePaymentsStatus({ healthy: false });
+  const signer = await loadShopSigner();
+  const nostrClient = new NostrClient(signer, config.fallbackRelays);
+  await nostrClient.init();
   lightningMonitor = startHealthMonitor(config.lightningAddress, {
     onChange: (status) => {
-      writePaymentsStatus(status);
-      if (status.healthy && nostrClient) retryPendingOrders(nostrClient);
+      if (status.healthy) retryPendingOrders(nostrClient);
+      else writePaymentsStatus(status);
     },
   });
   await lightningMonitor.ready;
-  if (lightningMonitor.isHealthy()) {
-    console.log('[Startup] ✓ Lightning Address is reachable');
-  } else {
-    console.warn(
-      '[Startup] ⚠ Lightning Address is not reachable - starting anyway; orders will be held and payments shown as unavailable until it recovers'
-    );
-  }
-
-  // Decode merchant nsec
-  console.log('\n[Startup] Decoding merchant credentials...');
-  let secretKey;
-  try {
-    secretKey = decodeNsec(config.merchantNsec);
-  } catch {
-    console.error('[Startup] Invalid merchant credentials');
-    throw new Error('Merchant credential decoding failed');
-  }
-
-  // Initialize Nostr client
-  console.log('[Startup] Connecting to Nostr relays...');
-  const client = new NostrClient(secretKey, config.fallbackRelays);
-  await client.init();
-  nostrClient = client;
+  const heartbeat = async () => {
+    try {
+      await deadline(signer.ping(), 15000);
+    } catch {
+      writePaymentsStatus({ healthy: false });
+      console.error('[Signer] Unavailable. Reconnecting with the approved client key.');
+      process.exit(1);
+    }
+    writePaymentsStatus({ healthy: lightningMonitor.isHealthy() });
+    void retryDeliveries(nostrClient);
+    setTimeout(heartbeat, 60000).unref();
+  };
+  void heartbeat();
 
   console.log('\n[Startup] ✓ Service ready - listening for orders\n');
   console.log('-'.repeat(50));
@@ -596,8 +609,8 @@ async function main() {
   // Start polling for gift wraps, unwrap, and dispatch by inner rumor kind/type.
   const unsubGiftWraps = nostrClient.subscribe(
     giftWrapFilter,
-    (giftWrap) => {
-      const rumor = nostrClient.unwrapGiftWrap(giftWrap);
+    async (giftWrap) => {
+      const rumor = await nostrClient.unwrapGiftWrap(giftWrap);
       if (!rumor) {
         return; // Not decryptable / not authenticated / not for us
       }
@@ -609,11 +622,11 @@ async function main() {
       const typeTag = rumor.tags.find((t) => t[0] === 'type');
 
       if (rumor.kind === ORDER_PROCESS_KIND && typeTag?.[1] === ORDER_MESSAGE_TYPE.ORDER_CREATION) {
-        Promise.resolve()
+        void Promise.resolve()
           .then(() => handleOrder(rumor, nostrClient))
           .catch(() => console.error('[Nostr] Order handler failed'));
       } else if (rumor.kind === PAYMENT_RECEIPT_KIND) {
-        Promise.resolve()
+        void Promise.resolve()
           .then(() => handlePaymentReceipt(rumor, nostrClient))
           .catch(() => console.error('[Nostr] Receipt handler failed'));
       } else {
@@ -627,6 +640,7 @@ async function main() {
   // Handle graceful shutdown
   process.on('SIGINT', () => {
     console.log('\n\n[Shutdown] Received SIGINT, closing connections...');
+    writePaymentsStatus({ healthy: false });
     unsubGiftWraps();
     lightningMonitor?.stop();
     nostrClient.close();
@@ -636,6 +650,7 @@ async function main() {
 
   process.on('SIGTERM', () => {
     console.log('\n\n[Shutdown] Received SIGTERM, closing connections...');
+    writePaymentsStatus({ healthy: false });
     unsubGiftWraps();
     lightningMonitor?.stop();
     nostrClient.close();

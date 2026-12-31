@@ -34,14 +34,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ProcessedStore } from '../lib/processedStore.js';
 
-// `lib/config.js` calls `requireEnv(...)` at import time and `index.js` imports
-// it, so these must be set BEFORE importing index.js. The merchant key is never
-// decoded here (main() is guarded and does not run on import), so any non-empty
-// values suffice to satisfy the config loader.
-process.env.MERCHANT_NSEC ||= 'nsec-test-placeholder';
 process.env.LIGHTNING_ADDRESS ||= 'robotechy@example.com';
 
-const { handleOrder, retryPendingOrders } = await import('../index.js');
+const { handleOrder, retryPendingOrders, retryDeliveries } = await import('../index.js');
 const { memoryStore, merchantPk, orderRumor, RATES, shopCatalog } =
   await import('./helpers/shop.js');
 
@@ -176,10 +171,10 @@ test('generateInvoice is called exactly once for a single order', async () => {
     1,
     'exactly one invoice must be generated per order (no second invoice)'
   );
-  // ...and it is generated for THIS order's amount and id.
+  // ...and it is generated for the amount alone.
   const [, amountArg, orderIdArg] = generateInvoiceSpy.calls[0];
   assert.equal(amountArg, ORDER_SATS, 'invoice generated for the server-priced amount');
-  assert.equal(orderIdArg, tagValue(order, 'order'), 'invoice generated for this order id');
+  assert.equal(orderIdArg, undefined, 'no buyer reference reaches the provider');
 });
 
 test('the kind-16 card and the kind-14 note both carry the IDENTICAL invoice generateInvoice returned', async () => {
@@ -361,4 +356,41 @@ test('invoice failure while Lightning is healthy still cancels the order', async
   const statuses = giftWrapsOfKind(nostrClient, 16);
   assert.equal(statuses.length, 1);
   assert.equal(tagValue(statuses[0].rumor, 'status'), 'cancelled');
+});
+
+test('signer recovery delivers the pending invoice without creating another', async () => {
+  const order = buildOrderRumor();
+  const failed = { ...nostrClient, sendGiftWrap: async () => { throw new Error('offline'); } };
+  await handleOrder(order, failed, deps());
+  const id = tagValue(order, 'order');
+  const record = store.getInvoice(id);
+  assert.equal(record.deliveryPending, true);
+  record.createdAt = Date.now() / 1000;
+  store.markDelivered = key => { delete store.getInvoice(key).deliveryPending; };
+  await retryDeliveries(nostrClient, store);
+  await retryDeliveries(nostrClient, store);
+  await handleOrder(order, nostrClient, deps());
+  assert.equal(generateInvoiceSpy.calls.length, 1);
+  assert.equal(giftWrapsOfKind(nostrClient, 16).length, 1);
+  assert.ok(giftWrapsOfKind(nostrClient, 14)[0].rumor.content.includes(FAKE_BOLT11));
+});
+
+test('a failed readable copy retries only the note without repeating the card', async () => {
+  const order = buildOrderRumor();
+  const send = nostrClient.sendGiftWrap;
+  const failNote = { ...nostrClient, sendGiftWrap: async (pk, rumor) => {
+    if (rumor.kind === 14) throw new Error('offline');
+    return send(pk, rumor);
+  }};
+  store.markCardDelivered = key => { store.getInvoice(key).cardDelivered = true; };
+  store.markDelivered = key => { delete store.getInvoice(key).deliveryPending; };
+  await handleOrder(order, failNote, deps());
+  const id = tagValue(order, 'order');
+  const record = store.getInvoice(id);
+  assert.equal(record.cardDelivered,true);
+  record.createdAt = Date.now() / 1000;
+  await retryDeliveries(nostrClient, store);
+  assert.equal(giftWrapsOfKind(nostrClient,16).length,1);
+  assert.equal(giftWrapsOfKind(nostrClient,14).length,1);
+  assert.equal(record.deliveryPending,undefined);
 });

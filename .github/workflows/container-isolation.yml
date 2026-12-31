@@ -1,0 +1,40 @@
+name: Container isolation
+on:
+  pull_request:
+    paths:
+      - 'Dockerfile'
+      - '.dockerignore'
+      - 'docker-entrypoint.sh'
+      - 'public-status.mjs'
+      - 'order-service/**'
+      - '.github/workflows/container-isolation.yml'
+permissions:
+  contents: read
+jobs:
+  smoke-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Build both images without any shop credentials
+        run: |
+          docker build -t shop-worker order-service
+          docker build -t shop-web .
+      - name: Verify isolation and unavailable checkout
+        run: |
+          docker run --rm --network none --read-only --cap-drop ALL shop-worker sh -ec '
+            test "$(id -u)" != 0
+            test ! -e /app/dist
+            test ! -e provision.mjs
+            test ! -e .env
+            node -e "import(\"./lib/shopSigner.js\")"
+          '
+          if docker run --rm --network none --read-only shop-worker; then exit 1; fi
+          docker run -d --name web --network none shop-web
+          sleep 5
+          docker exec web sh -ec '
+            test ! -e /app/order-service/index.js
+            test ! -e /app/order-service/lib/shopSigner.js
+            test ! -e /app/order-service/data
+            node -e "import(\"./order-service/lib/archiver.js\")"
+            wget -qO- http://127.0.0.1:3000/payments-status.json | grep unavailable
+          '

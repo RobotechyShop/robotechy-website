@@ -2,11 +2,10 @@
 :toc: auto
 :toclevels: 2
 
-Production robotechy runs as a Docker container (`robotechy`) in the *apps-stack*
-on the self-hosted *black-panther* box. The container builds from this repo's
-`Dockerfile` and runs *both* the static frontend and the order-service backend
-(the order service can't run on a static/CDN host, which is why we don't deploy
-the build to a static target).
+Deploy the public website and the outbound-only processor as separate containers.
+The tag workflow below updates only the public site. Pin the worker independently
+in the private apps stack. Coordinate the first cutover with the infrastructure
+change and sign-in described in the link:../README.md#isolated-order-processor[operator guide].
 
 [NOTE]
 There is also a `nostr-deploy-cli` (`npm run deploy`) path that publishes a
@@ -152,8 +151,9 @@ keeps the repo, the tag history and the footer version honest.
 == Container reference
 
 * Service `robotechy` in `apps-stack/docker-compose.yml`, published on `8084:3000`.
-* Env: `MERCHANT_NSEC`, `LIGHTNING_ADDRESS`, `FALLBACK_RELAYS` (order service);
-  without the first two it runs frontend-only.
+* The worker receives a pinned shop npub, approved relay list, Lightning Address
+  and read-only remote signer client secrets. It has no published ports.
+* Share only the payment status directory, read-only on the website.
 * Volume: mount a named volume at `/app/order-service/data` — it holds the
   order-service dedup store (`.processed.json`), which must survive container
   *rebuilds* (not just restarts). Without it, every deploy wipes the store and
