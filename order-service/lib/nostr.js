@@ -282,7 +282,7 @@ export class InboxBatch {
         while (running() && queue.length) {
           const event = queue.shift();
           try {
-            // A held order relies on relay replay after restart.
+            // A handler can request a later retry without acknowledging the wrap.
             if ((await handle(event)) === false) {
               this.failures.set(event.id, { count: 0, until: now + 60000 });
               continue;

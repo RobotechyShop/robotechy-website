@@ -230,3 +230,33 @@ test('startup fails closed with a stage and allowlisted code, without file conte
   assert.ok(!corrupt.stderr.includes('private-broken-file'));
   assert.equal(readFileSync(file, 'utf8'), 'private-broken-file');
 });
+
+test('held orders recover as one cancellation without storing pricing or delivery fields', async (t) => {
+  const { store, client, calls, restore, file } = fixture(t);
+  const pending = new Map();
+  const order = orderRumor({
+    buyerPubkey: buyer,
+    orderId: 'held',
+    amount: 81250,
+    address: 'SECRET-ADDRESS',
+  });
+  const deps = { store, pending, isLightningHealthy: () => false };
+  await handleOrder(order, client, deps);
+  const held = pending.get('held');
+  await handleOrder(order, client, deps);
+  assert.equal(pending.get('held'), held);
+  assert.equal(pending.size, 1);
+  await retryDeliveries(client, store);
+  assert.equal(calls.length, 0);
+  const persisted = JSON.parse(readFileSync(file, 'utf8'));
+  assert.deepEqual(persisted.actions.held, { state: 'received', buyerPubkey: buyer });
+  assert.doesNotMatch(JSON.stringify(persisted), /SECRET-ADDRESS|countryCode|shippingRef|items/);
+  const after = restore();
+  await retryDeliveries(client, after);
+  await handleOrder(order, client, { store: after });
+  await retryDeliveries(client, restore());
+  assert.deepEqual(
+    calls.map((c) => c.status),
+    ['cancelled', undefined]
+  );
+});

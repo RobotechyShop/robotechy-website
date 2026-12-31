@@ -104,22 +104,15 @@ const defaultSleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // when handleOrder is imported by tests, which then treat Lightning as healthy.
 let lightningMonitor = null;
 
-// Orders held while Lightning is unavailable: orderId -> parsed pricing fields. They are
-// NOT in the dedup store, so they are invoiced once Lightning recovers
-// (retryPendingOrders) — or, after a restart, when the 2-day gift-wrap
-// lookback delivers them again. Capped so an outage can't grow it unbounded.
+// Pricing inputs stay in memory. Journal only the order ID and buyer key.
+// A restart recovers an interrupted cancellation without waiting for relay replay.
 const pendingOrders = new Map();
 const MAX_PENDING_ORDERS = 500;
 
-/**
- * Hold an order until Lightning recovers. Its dedup entry is NOT kept, so it
- * will be processed (exactly once) later.
- */
-function deferOrder(order, pending) {
+async function deferOrder(order, pending, store, client) {
   if (!pending.has(order.orderId) && pending.size >= MAX_PENDING_ORDERS) {
-    console.warn(
-      `[Order] Holding limit reached (${MAX_PENDING_ORDERS}). Skipping order until restart.`
-    );
+    console.warn('[Order] Holding limit reached. Refusing new order.');
+    await cancelOrder(order, 'the order queue is full', client, store);
     return;
   }
   pending.set(order.orderId, order);
@@ -140,7 +133,8 @@ export async function retryPendingOrders(nostrClient, deps = {}) {
     Array.from({ length: 3 }, async () => {
       while (queue.length) {
         const order = queue.shift();
-        pending.delete(order.orderId);
+        // Another retry may already have claimed the same snapshot.
+        if (pending.get(order.orderId) !== order) continue;
         try {
           await processOrder(order, nostrClient, deps);
         } catch (error) {
@@ -361,21 +355,24 @@ async function processOrder(
   // Skip if already processed (persisted across restarts to avoid re-invoicing).
   // An issued-invoice record outlives the 2-day dedup entry, so a replayed
   // order id is still recognised and never overwrites the original invoice.
-  if (store.hasOrder(order.orderId) || store.getInvoice?.(order.orderId)) {
+  const held = pending.get(order.orderId);
+  const resuming = held === order;
+  if (
+    (held && held !== order) ||
+    (store.hasOrder(order.orderId) && !resuming) ||
+    store.getInvoice?.(order.orderId)
+  ) {
     console.log('[Order] Skipping duplicate order');
     return;
   }
 
-  // Lightning down: don't invoice, and don't mark the order processed, so it is
-  // retried when Lightning recovers instead of being cancelled or lost.
+  // Reserve before any await. Only the exact in-memory queue entry may resume.
+  // A replayed wrap is a different object and cannot replace a pending order.
+  if (!resuming) store.addOrder(order.orderId, order.buyerPubkey);
   if (!isLightningHealthy()) {
-    deferOrder(order, pending);
-    return false;
+    return deferOrder(order, pending, store, nostrClient);
   }
   pending.delete(order.orderId);
-  // Synchronous with the dedup check above (no await in between), so a
-  // concurrent copy of this order can't also get past it.
-  store.addOrder(order.orderId, order.buyerPubkey);
 
   // Log only operational stages. Even short identifiers and error text may contain buyer input.
   console.log('[Order] New order received');
@@ -434,9 +431,7 @@ async function processOrder(
     // invoice record was stored (addInvoice is the last step above), so the
     // retry can't double-invoice.
     if (!store.getInvoice?.(order.orderId) && !(await recheckLightning())) {
-      store.removeOrder(order.orderId);
-      deferOrder(order, pending);
-      return false;
+      return deferOrder(order, pending, store, nostrClient);
     }
     await cancelOrder(order, "we couldn't create a Lightning invoice just now", nostrClient, store);
     return;

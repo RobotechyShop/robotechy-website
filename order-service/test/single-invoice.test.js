@@ -297,7 +297,7 @@ test('retries retain only the destination country from the address and keep cont
   assert.equal(generateInvoiceSpy.calls.length, 1);
 });
 
-test('Lightning down: the order is held, not invoiced and not marked processed', async () => {
+test('Lightning down: reserve the held order ID before invoicing', async () => {
   const order = buildOrderRumor();
   const pending = new Map();
   await handleOrder(order, nostrClient, { ...deps(), isLightningHealthy: () => false, pending });
@@ -305,7 +305,7 @@ test('Lightning down: the order is held, not invoiced and not marked processed',
   assert.equal(generateInvoiceSpy.calls.length, 0, 'no invoice while Lightning is down');
   assert.equal(nostrClient.giftWraps.length, 0, 'nothing sent (no cancellation either)');
   const orderId = tagValue(order, 'order');
-  assert.equal(store.hasOrder(orderId), false, 'not in the dedup store, so it is retried');
+  assert.equal(store.hasOrder(orderId), true, 'reserved against replay during the outage');
   assert.equal(pending.size, 1, 'held for retry');
 
   // Recovery: retrying the held order invoices it exactly once, even if the same
@@ -335,7 +335,7 @@ test('Lightning fails mid-order: a failed probe holds the order instead of cance
     pending,
   });
   assert.equal(nostrClient.giftWraps.length, 0, 'no cancellation sent');
-  assert.equal(store.hasOrder(tagValue(order, 'order')), false);
+  assert.equal(store.hasOrder(tagValue(order, 'order')), true);
   assert.equal(pending.size, 1);
   assert.equal(pending.get(tagValue(order, 'order')).countryCode, 'GB');
   assert.ok(!JSON.stringify([...pending.values()]).includes(tagValue(order, 'address')));

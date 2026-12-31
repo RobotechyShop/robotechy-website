@@ -159,7 +159,11 @@ If delivery fails, the worker retries the original payment request for up to
 15 minutes without minting another invoice. A relay acknowledgement does not
 prove that a buyer has read the message. The worker persists pending status
 notifications with order references and recipient keys so it can retry after
-restart. It sends an expiry notice if the invoice delivery window closes.
+restart. During a Lightning outage, only the pricing inputs remain in memory.
+The worker reserves the order reference and buyer key before waiting. If the
+worker restarts before invoicing, it sends a cancellation using this record,
+without saving the cart, country or contact fields. It sends an expiry notice
+if the invoice delivery window closes.
 Inspect unresolved deliveries privately with `node expired.mjs` inside the
 worker. See [deployment and recovery](docs/DEPLOYMENT.adoc) before upgrading.
 
