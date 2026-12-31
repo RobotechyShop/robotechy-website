@@ -112,8 +112,8 @@ export class NostrClient {
           .map((t) => t[1])
           .filter(Boolean);
       }
-    } catch (error) {
-      console.warn(`[Nostr] Failed to fetch relays for ${pubkey.slice(0, 8)}:`, error.message);
+    } catch {
+      console.warn('[Nostr] Failed to fetch recipient relays');
     }
     return [];
   }
@@ -189,9 +189,7 @@ export class NostrClient {
     // Publish to both merchant and recipient relays
     const targetRelays = await this.getPublishRelays(recipientPubkey);
 
-    console.log(
-      `[Nostr] Sending DM to ${recipientPubkey.slice(0, 8)}... via ${targetRelays.length} relays`
-    );
+    console.log(`[Nostr] Sending DM via ${targetRelays.length} relays`);
     return this.publishEvent(eventTemplate, targetRelays);
   }
 
@@ -227,9 +225,7 @@ export class NostrClient {
       // The relay pool verifies signatures on receipt; re-check here so this
       // method is safe for any caller (and a tampered copy can't slip through).
       if (!isSignedEvent(giftWrapEvent)) {
-        console.warn(
-          `[Nostr] Gift wrap ${giftWrapEvent.id?.slice(0, 8)}: invalid gift wrap signature`
-        );
+        console.warn('[Nostr] Invalid gift wrap signature');
         return null;
       }
 
@@ -241,14 +237,12 @@ export class NostrClient {
       const seal = JSON.parse(sealJson);
 
       if (seal.kind !== 13) {
-        console.warn(
-          `[Nostr] Gift wrap ${giftWrapEvent.id?.slice(0, 8)}: invalid seal kind ${seal.kind}`
-        );
+        console.warn('[Nostr] Invalid seal kind');
         return null;
       }
 
       if (typeof seal.pubkey !== 'string' || !/^[0-9a-f]{64}$/.test(seal.pubkey)) {
-        console.warn(`[Nostr] Gift wrap ${giftWrapEvent.id?.slice(0, 8)}: invalid seal pubkey`);
+        console.warn('[Nostr] Invalid seal pubkey');
         return null;
       }
 
@@ -256,9 +250,7 @@ export class NostrClient {
       // this shop's website sends them (see the method comment): for those,
       // authentication comes from the step-2 decrypt plus the pubkey binding.
       if (seal.sig !== undefined && !isSignedEvent(seal)) {
-        console.warn(
-          `[Nostr] Gift wrap ${giftWrapEvent.id?.slice(0, 8)}: seal signature does not verify`
-        );
+        console.warn('[Nostr] Seal signature does not verify');
         return null;
       }
 
@@ -272,18 +264,13 @@ export class NostrClient {
       // Bind the rumor to the seal: the rumor's claimed author must be the seal's
       // (authenticated) sender, or the sender was forged.
       if (seal.pubkey !== rumor.pubkey) {
-        console.warn(
-          `[Nostr] Gift wrap ${giftWrapEvent.id?.slice(0, 8)}: sender not authenticated (seal/rumor pubkey mismatch)`
-        );
+        console.warn('[Nostr] Sender not authenticated (seal/rumor pubkey mismatch)');
         return null;
       }
 
       return rumor;
-    } catch (error) {
-      console.warn(
-        `[Nostr] Failed to unwrap gift wrap ${giftWrapEvent.id?.slice(0, 8)}:`,
-        error.message
-      );
+    } catch {
+      console.warn('[Nostr] Failed to unwrap gift wrap');
       return null;
     }
   }
@@ -309,9 +296,7 @@ export class NostrClient {
 
     const targetRelays = await this.getPublishRelays(recipientPubkey);
 
-    console.log(
-      `[Nostr] Sending gift wrap (inner kind ${rumor.kind}) to ${recipientPubkey.slice(0, 8)}... via ${targetRelays.length} relays`
-    );
+    console.log(`[Nostr] Sending gift wrap via ${targetRelays.length} relays`);
 
     // SimplePool.publish returns an array of promises. Wait for a relay ACK
     // before treating delivery to the buyer as successful.
@@ -375,8 +360,8 @@ export class NostrClient {
           const maxCreatedAt = Math.max(...events.map((e) => e.created_at));
           currentSince = Math.max(currentSince, maxCreatedAt - sinceLookbackSeconds);
         }
-      } catch (error) {
-        console.warn('[Nostr] Poll error:', error.message);
+      } catch {
+        console.warn('[Nostr] Relay poll failed');
       }
 
       if (isRunning) {

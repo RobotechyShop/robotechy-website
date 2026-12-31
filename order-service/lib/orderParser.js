@@ -51,10 +51,48 @@ export function parseQuantity(raw) {
   return Number.isSafeInteger(value) && value > 0 ? value : null;
 }
 
+let englishCountryNames = null;
+
+/** English region name -> alpha-2 code, built once from ICU (as Intl.DisplayNames in the browser). */
+function countryCodeForName(name) {
+  if (!englishCountryNames) {
+    englishCountryNames = new Map();
+    const names = new Intl.DisplayNames(['en'], { type: 'region', fallback: 'none' });
+    for (let a = 65; a <= 90; a += 1) {
+      for (let b = 65; b <= 90; b += 1) {
+        const code = String.fromCharCode(a, b);
+        // Skip deprecated aliases (UK -> GB, BU -> MM, ...) that share a name.
+        if (Intl.getCanonicalLocales(`und-${code}`)[0] !== `und-${code}`) continue;
+        const label = names.of(code);
+        if (label) englishCountryNames.set(label.toLowerCase(), code);
+      }
+    }
+  }
+  return englishCountryNames.get(name.trim().toLowerCase());
+}
+
+/**
+ * The order's ship-to country (alpha-2), or null when it can't be determined.
+ *
+ * The checkout sends it as a `country` tag; the `address` tag also ends with
+ * the country's display name (gammaOrderUtils.ts formatAddress), localised to
+ * the buyer's browser. When that name is recognisably ANOTHER country than the
+ * tag, the order is inconsistent and gets null. Without a tag (older clients)
+ * an English country name in the address is used.
+ */
+export function destinationCountry(order) {
+  const lastSegment = (order.address ?? '').split(',').at(-1) ?? '';
+  const fromAddress = lastSegment ? countryCodeForName(lastSegment) : undefined;
+  if (order.countryCode) {
+    return fromAddress && fromAddress !== order.countryCode ? null : order.countryCode;
+  }
+  return fromAddress ?? null;
+}
+
 /**
  * Parse a Kind 16 Type 1 order event
  * @param {import('nostr-tools').Event} event
- * @returns {{orderId: string, buyerPubkey: string, amount: number, items: Array<{ref: string, quantity: number | null}>, shippingRef?: string, countryCode?: string, address: string, email: string, phone?: string, message?: string} | null}
+ * @returns {{orderId: string, buyerPubkey: string, amount: number, items: Array<{ref: string, quantity: number | null}>, shippingRef?: string, countryCode: string | null} | null}
  */
 export function parseOrderEvent(event) {
   if (event.kind !== ORDER_PROCESS_KIND) {
@@ -69,8 +107,6 @@ export function parseOrderEvent(event) {
   const orderTag = tagList(event).find(t => t[0] === 'order');
   const amountTag = tagList(event).find(t => t[0] === 'amount');
   const addressTag = tagList(event).find(t => t[0] === 'address');
-  const emailTag = tagList(event).find(t => t[0] === 'email');
-  const phoneTag = tagList(event).find(t => t[0] === 'phone');
   const shippingTag = tagList(event).find(t => t[0] === 'shipping' && typeof t[1] === 'string');
   const countryTag = tagList(event).find(t => t[0] === 'country' && typeof t[1] === 'string');
 
@@ -84,15 +120,15 @@ export function parseOrderEvent(event) {
   // outright so nothing downstream sees NaN, negatives or absurd magnitudes.
   const amount = parseSatAmount(amountTag[1]);
   if (amount === null) {
-    console.warn(`[OrderParser] Rejecting order with invalid amount ${JSON.stringify(amountTag[1])}`);
+    console.warn('[OrderParser] Rejecting order with invalid amount');
     return null;
   }
 
   // Parse item tags: ['item', 'product_ref', 'quantity']. A null quantity is
   // kept (not defaulted) so pricing can cancel the order with a reason.
-  const itemTags = event.tags.filter(t => t[0] === 'item');
+  const itemTags = tagList(event).filter(t => t[0] === 'item');
   const items = itemTags.map(t => ({
-    ref: t[1],           // e.g., "30402:pubkey:d-tag"
+    ref: typeof t[1] === 'string' ? t[1] : '',           // e.g., "30402:pubkey:d-tag"
     quantity: parseQuantity(t[2]),
   }));
 
@@ -104,12 +140,13 @@ export function parseOrderEvent(event) {
     // Chosen shipping option per the Gamma spec: "30406:<pubkey>:<d-tag>".
     // Absent when the buyer picked one of the website's legacy fallback zones.
     shippingRef: shippingTag?.[1] || undefined,
-    // Ship-to country (ISO 3166-1 alpha-2) the checkout filtered shipping by.
-    countryCode: /^[A-Za-z]{2}$/.test(countryTag?.[1] ?? '') ? countryTag[1].toUpperCase() : undefined,
-    address: addressTag?.[1] || '',
-    email: emailTag?.[1] || '',
-    phone: phoneTag?.[1],
-    message: event.content || undefined,
+    // Read the address once for legacy orders and conflicting country tags.
+    // Keep only pricing and delivery data needed by the payment worker.
+    countryCode: destinationCountry({
+      countryCode: countryTag && /^[A-Za-z]{2}$/.test(countryTag[1])
+        ? countryTag[1].toUpperCase() : undefined,
+      address: typeof addressTag?.[1] === 'string' ? addressTag[1] : '',
+    }),
   };
 }
 

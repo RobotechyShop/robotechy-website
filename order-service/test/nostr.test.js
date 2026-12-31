@@ -195,6 +195,20 @@ test('subscribe keeps the since cursor monotonic (never moves backwards)', async
   }
 });
 
+test('unwrap failure logs a fixed reason without the malformed private contents', (t) => {
+  const merchantSk = generateSecretKey();
+  const senderSk = generateSecretKey();
+  const client = new NostrClient(merchantSk, []);
+  const wrap = finalizeEvent({
+    kind: 1059, created_at: now(), tags: [],
+    content: encryptTo(senderSk, getPublicKey(merchantSk), 'private-contact@example.invalid'),
+  }, senderSk);
+  const warnings = [];
+  t.mock.method(console, 'warn', (...args) => warnings.push(args));
+  assert.equal(client.unwrapGiftWrap(wrap), null);
+  assert.deepEqual(warnings, [['[Nostr] Failed to unwrap gift wrap']]);
+});
+
 test('requires buyer delivery and treats sender-copy failure as non-fatal', async () => {
   const merchantKey = generateSecretKey();
   const buyer = getPublicKey(generateSecretKey());
