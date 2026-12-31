@@ -102,44 +102,6 @@ export const LEGACY_SHIPPING_ZONES = [
   { title: 'Worldwide', amount: 25, currency: 'GBP', countries: [] },
 ];
 
-let englishCountryNames = null;
-
-/** English region name -> alpha-2 code, built once from ICU (as Intl.DisplayNames in the browser). */
-function countryCodeForName(name) {
-  if (!englishCountryNames) {
-    englishCountryNames = new Map();
-    const names = new Intl.DisplayNames(['en'], { type: 'region', fallback: 'none' });
-    for (let a = 65; a <= 90; a += 1) {
-      for (let b = 65; b <= 90; b += 1) {
-        const code = String.fromCharCode(a, b);
-        // Skip deprecated aliases (UK -> GB, BU -> MM, ...) that share a name.
-        if (Intl.getCanonicalLocales(`und-${code}`)[0] !== `und-${code}`) continue;
-        const label = names.of(code);
-        if (label) englishCountryNames.set(label.toLowerCase(), code);
-      }
-    }
-  }
-  return englishCountryNames.get(name.trim().toLowerCase());
-}
-
-/**
- * The order's ship-to country (alpha-2), or null when it can't be determined.
- *
- * The checkout sends it as a `country` tag; the `address` tag also ends with
- * the country's display name (gammaOrderUtils.ts formatAddress), localised to
- * the buyer's browser. When that name is recognisably ANOTHER country than the
- * tag, the order is inconsistent and gets null. Without a tag (older clients)
- * an English country name in the address is used.
- */
-export function destinationCountry(order) {
-  const lastSegment = (order.address ?? '').split(',').at(-1) ?? '';
-  const fromAddress = lastSegment ? countryCodeForName(lastSegment) : undefined;
-  if (order.countryCode) {
-    return fromAddress && fromAddress !== order.countryCode ? null : order.countryCode;
-  }
-  return fromAddress ?? null;
-}
-
 /**
  * shippingSelection.ts shipsToCountry: no `country` tag means worldwide.
  * Codes are compared as alpha-2; anything else never matches (fail closed).
@@ -364,7 +326,7 @@ export function priceOrder(order, catalog, { merchantPubkey, merchantName = 'Rob
 
   /** @type {Array<{ sats: number, fiatSats: number }>} */
   let shippingCandidates;
-  const country = destinationCountry(order);
+  const country = order.countryCode;
   if (order.shippingRef) {
     if (!allowed.includes(order.shippingRef)) {
       return reject('the chosen shipping method is not available for these items');

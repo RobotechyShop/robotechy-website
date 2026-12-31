@@ -20,8 +20,8 @@
  * Hermetic: the Lightning provider (`generateInvoice`) is injected as a spy, the
  * relay/publish layer is a fake `nostrClient`, the catalog is a signed fixture
  * (test/helpers/shop.js) priced at fixed rates, and the dedup store is an in-memory
- * stub — so no network is touched and the on-disk `.processed.json` is never read
- * or written.
+ * stub except for one retry test using a fresh temporary store. No network or
+ * production payment records are needed.
  *
  * Runs on Node's built-in test runner (no extra deps): `node --test`.
  */
@@ -29,6 +29,10 @@
 import { test, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { ProcessedStore } from '../lib/processedStore.js';
 
 // `lib/config.js` calls `requireEnv(...)` at import time and `index.js` imports
 // it, so these must be set BEFORE importing index.js. The merchant key is never
@@ -268,6 +272,34 @@ test('a duplicate order is skipped — no second invoice and no further gift wra
   );
 });
 
+test('retries retain only the destination country from the address and keep contact fields off disk', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'checkout-privacy-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'state.json');
+  const order = orderRumor({ amount: ORDER_SATS, country: null });
+  order.tags.push(['phone', 'private-phone'], ['name', 'private-name']);
+  const pending = new Map();
+  const options = { ...deps(), pending, store: new ProcessedStore(file) };
+  await handleOrder(order, nostrClient, { ...options, isLightningHealthy: () => false });
+  const held = pending.get(tagValue(order, 'order'));
+  const sensitive = ['private-phone', 'private-name', tagValue(order, 'email'),
+    tagValue(order, 'address'), order.content];
+  assert.equal(held.countryCode, 'GB', 'legacy country inferred before discarding the address');
+  assert.deepEqual(Object.keys(held).sort(),
+    ['amount', 'buyerPubkey', 'countryCode', 'items', 'orderId', 'shippingRef']);
+  await retryPendingOrders(nostrClient, options);
+  assert.equal(generateInvoiceSpy.calls.length, 1);
+  const raw = readFileSync(file, 'utf8');
+  for (const value of sensitive) {
+    assert.ok(!JSON.stringify(held).includes(value));
+    assert.ok(!raw.includes(value));
+  }
+  const restored = new ProcessedStore(file);
+  assert.ok(restored.getInvoice(tagValue(order, 'order')));
+  await handleOrder(order, nostrClient, { ...options, store: restored });
+  assert.equal(generateInvoiceSpy.calls.length, 1);
+});
+
 test('Lightning down: the order is held, not invoiced and not marked processed', async () => {
   const order = buildOrderRumor();
   const pending = new Map();
@@ -282,18 +314,10 @@ test('Lightning down: the order is held, not invoiced and not marked processed',
   // Recovery: retrying the held order invoices it exactly once, even if the same
   // order also arrives again at the same moment.
   const healthy = { ...deps(), isLightningHealthy: () => true, pending };
-  const handled = [];
-  retryPendingOrders(nostrClient, {
-    pending,
-    handle: (event, client) => {
-      const p = handleOrder(event, client, healthy);
-      handled.push(p);
-      return p;
-    },
-  });
-  handled.push(handleOrder(order, nostrClient, healthy));
-  await new Promise((r) => setImmediate(r));
-  await Promise.all(handled);
+  await Promise.all([
+    retryPendingOrders(nostrClient, healthy),
+    handleOrder(order, nostrClient, healthy),
+  ]);
 
   assert.equal(pending.size, 0);
   assert.equal(generateInvoiceSpy.calls.length, 1, 'invoiced exactly once on recovery');
@@ -316,6 +340,8 @@ test('Lightning fails mid-order: a failed probe holds the order instead of cance
   assert.equal(nostrClient.giftWraps.length, 0, 'no cancellation sent');
   assert.equal(store.hasOrder(tagValue(order, 'order')), false);
   assert.equal(pending.size, 1);
+  assert.equal(pending.get(tagValue(order, 'order')).countryCode, 'GB');
+  assert.ok(!JSON.stringify([...pending.values()]).includes(tagValue(order, 'address')));
 });
 
 test('invoice failure while Lightning is healthy still cancels the order', async () => {

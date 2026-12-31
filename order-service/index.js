@@ -79,7 +79,7 @@ const defaultSleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // when handleOrder is imported by tests, which then treat Lightning as healthy.
 let lightningMonitor = null;
 
-// Orders held while Lightning is unavailable: orderId -> order rumor. They are
+// Orders held while Lightning is unavailable: orderId -> parsed pricing fields. They are
 // NOT in the dedup store, so they are invoiced once Lightning recovers
 // (retryPendingOrders) — or, after a restart, when the 2-day gift-wrap
 // lookback delivers them again. Capped so an outage can't grow it unbounded.
@@ -90,14 +90,14 @@ const MAX_PENDING_ORDERS = 500;
  * Hold an order until Lightning recovers. Its dedup entry is NOT kept, so it
  * will be processed (exactly once) later.
  */
-function deferOrder(order, event, pending) {
+function deferOrder(order, pending) {
   if (!pending.has(order.orderId) && pending.size >= MAX_PENDING_ORDERS) {
     console.warn(
       `[Order] Holding limit reached (${MAX_PENDING_ORDERS}). Skipping order until restart.`
     );
     return;
   }
-  pending.set(order.orderId, event);
+  pending.set(order.orderId, order);
   console.warn(
     `[Order] Lightning unavailable. Holding orders for retry (${pending.size} held).`
   );
@@ -108,18 +108,15 @@ function deferOrder(order, event, pending) {
  * check (and the synchronous addOrder that follows it) guarantees each order is
  * invoiced at most once, even if the same order also arrives again meanwhile.
  */
-export function retryPendingOrders(
-  nostrClient,
-  { pending = pendingOrders, handle = handleOrder } = {}
-) {
+export async function retryPendingOrders(nostrClient, deps = {}) {
+  const pending = deps.pending ?? pendingOrders;
   if (pending.size === 0) return;
   console.log(`[Order] Lightning payments recovered - retrying ${pending.size} held order(s)`);
-  for (const [orderId, event] of [...pending]) {
-    pending.delete(orderId);
-    Promise.resolve()
-      .then(() => handle(event, nostrClient))
+  await Promise.all([...pending.values()].map((order) => {
+    pending.delete(order.orderId);
+    return processOrder(order, nostrClient, deps)
       .catch(() => console.error('[Order] Retry of held order failed'));
-  }
+  }));
 }
 
 /**
@@ -274,8 +271,13 @@ async function priceWithRetry(
  *   pending?: Map<string, object>,
  * }} [deps]
  */
-export async function handleOrder(
-  event,
+export async function handleOrder(event, nostrClient, deps) {
+  const order = parseOrderEvent(event);
+  if (order) return processOrder(order, nostrClient, deps);
+}
+
+async function processOrder(
+  order,
   nostrClient,
   {
     generateInvoice: genInvoice = generateInvoice,
@@ -291,11 +293,6 @@ export async function handleOrder(
     pending = pendingOrders,
   } = {}
 ) {
-  const order = parseOrderEvent(event);
-  if (!order) {
-    return;
-  }
-
   // Skip if already processed (persisted across restarts to avoid re-invoicing).
   // An issued-invoice record outlives the 2-day dedup entry, so a replayed
   // order id is still recognised and never overwrites the original invoice.
@@ -307,7 +304,7 @@ export async function handleOrder(
   // Lightning down: don't invoice, and don't mark the order processed, so it is
   // retried when Lightning recovers instead of being cancelled or lost.
   if (!isLightningHealthy()) {
-    deferOrder(order, event, pending);
+    deferOrder(order, pending);
     return;
   }
   pending.delete(order.orderId);
@@ -368,7 +365,7 @@ export async function handleOrder(
     // retry can't double-invoice.
     if (!store.getInvoice?.(order.orderId) && !(await recheckLightning())) {
       store.removeOrder(order.orderId);
-      deferOrder(order, event, pending);
+      deferOrder(order, pending);
       return;
     }
     await cancelOrder(order, "we couldn't create a Lightning invoice just now", nostrClient);
