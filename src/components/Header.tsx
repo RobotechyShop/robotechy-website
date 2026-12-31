@@ -1,4 +1,4 @@
-import { Home, BookOpen, Mail, ShoppingCart, Sun, Moon, Monitor } from 'lucide-react';
+import { Home, BookOpen, Printer, Mail, ShoppingCart, Sun, Moon, Monitor } from 'lucide-react';
 import { LoginArea } from '@/components/auth/LoginArea';
 import { CartDrawer } from '@/components/cart/CartDrawer';
 import { useCart } from '@/hooks/useCart';
@@ -41,13 +41,13 @@ export function Header() {
   return (
     <header className="border-b bg-white dark:bg-neutral-900 sticky top-0 z-50 shadow-sm">
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
-        <div className="flex items-center justify-between h-20">
-          <div className="flex items-center gap-3">
-            <a href="/" className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-y-1 py-2 md:h-20 md:flex-nowrap md:py-0">
+          <div className="flex min-w-0 flex-1 items-center gap-2 pr-2">
+            <a href="/" className="min-w-0">
               <img
                 src="/images/robotechy-logo-300x300.png"
                 alt="Robotechy"
-                className="h-8 object-contain"
+                className="h-7 md:h-8 object-contain"
               />
             </a>
             {TEST_MODE && (
@@ -56,7 +56,7 @@ export function Header() {
               </span>
             )}
           </div>
-          <nav className="flex items-center gap-2 text-sm font-medium">
+          <nav className="order-last flex w-full items-center justify-between text-sm font-medium md:order-none md:w-auto md:gap-2 md:mr-2">
             <a
               href="/"
               className="p-2 text-sage-700 hover:text-robotechy-green-dark dark:text-sage-300 dark:hover:text-robotechy-green-dark transition-colors"
@@ -71,6 +71,14 @@ export function Header() {
               aria-label="Story"
             >
               <BookOpen className="h-5 w-5" />
+            </a>
+            <a
+              href="/custom-3d-prints"
+              className="p-2 text-sage-700 hover:text-robotechy-green-dark dark:text-sage-300 dark:hover:text-robotechy-green-dark transition-colors"
+              title="Custom 3D prints"
+              aria-label="Custom 3D prints"
+            >
+              <Printer className="h-5 w-5" />
             </a>
             <button
               type="button"
@@ -105,8 +113,8 @@ export function Header() {
             >
               <ThemeIcon className="h-5 w-5" />
             </button>
-            <LoginArea className="max-w-60" />
           </nav>
+          <LoginArea className="max-w-60 max-md:[&>div]:gap-1 max-md:[&_button]:px-2 max-md:[&_button]:gap-1" />
         </div>
       </div>
 

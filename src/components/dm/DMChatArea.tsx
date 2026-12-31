@@ -23,6 +23,7 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/comp
 import { ArrowLeft, Send, Loader2, AlertTriangle, Key, ShieldCheck } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { NoteContent } from '@/components/NoteContent';
+import { ModelDownload } from '@/components/print/ModelDownload';
 import { InvoicePayButton } from '@/components/dm/InvoicePayButton';
 import { useToast } from '@/hooks/useToast';
 import type { NostrEvent } from '@nostrify/nostrify';
@@ -173,6 +174,11 @@ const MessageBubble = memo(
             // Kind 16/17: Render gift-wrapped commerce events (order, payment
             // request, status, shipping, receipt) as a structured card.
             <CommerceCard event={messageEvent} isHighlighted={isHighlightedOrder} />
+          ) : isFileAttachment &&
+            messageEvent.tags.some(
+              ([key, value]) => key === 'file-type' && value === 'model/stl'
+            ) ? (
+            <ModelDownload event={messageEvent} />
           ) : isFileAttachment ? (
             // Kind 15: Use NoteContent to render files/media with imeta tags
             <div className="text-sm">
