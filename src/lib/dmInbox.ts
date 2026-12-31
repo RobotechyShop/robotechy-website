@@ -1,4 +1,4 @@
-import type { NostrEvent } from '@nostrify/nostrify';
+import type { NostrEvent, NPool } from '@nostrify/nostrify';
 import { verifyEvent } from 'nostr-tools';
 import { SHOP_RELAYS } from './shopRelays';
 
@@ -16,4 +16,97 @@ export function inboxRelays(events: NostrEvent[], pubkey: string) {
     .map(([, url]) => url)
     .slice(0, 10);
   return relays.length ? relays : [...SHOP_RELAYS];
+}
+
+// Checkpoints belong to the encrypted message cache, never to project data.
+// A capped scan resumes at its oldest complete page on the next load.
+export type RelayCheckpoints = Record<
+  string,
+  { synced: number; backfill?: { until: number; started: number } }
+>;
+const overlap = 2 * 24 * 60 * 60;
+// Each relay may return a different time range. A single cursor over merged
+// pages can skip an entire interval on the busiest relay.
+export async function inboxHistory(
+  pool: NPool,
+  relays: string[],
+  recipient: string,
+  since: number,
+  limits: { batch: number; total: number; timeout: number },
+  isCurrent: () => boolean,
+  progress: (count: number) => void,
+  previous: RelayCheckpoints = {},
+  known: ReadonlySet<string> = new Set()
+) {
+  const events = new Map<string, NostrEvent>();
+  const now = Math.floor(Date.now() / 1000);
+  const checkpoints = { ...previous };
+  let complete = true;
+  await Promise.all(
+    relays.map(async (relay) => {
+      const prior = previous[relay];
+      const started = prior?.backfill?.started ?? now;
+      let until = prior?.backfill?.until;
+      const start = prior ? Math.max(0, prior.synced - overlap) : since;
+      try {
+        const connection = pool.relay(relay);
+        for (let offset = 0; offset < limits.total && isCurrent(); offset += limits.batch) {
+          const limit = Math.min(limits.batch, limits.total - offset);
+          const batch: NostrEvent[] = [];
+          let ended = false;
+          // NPool.query returns partial results on timeouts. Require an actual
+          // end-of-stored-events marker before advancing the inbox watermark.
+          const filter = {
+            kinds: [1059],
+            '#p': [recipient],
+            since: start,
+            limit,
+            ...(until === undefined ? {} : { until }),
+          };
+          for await (const msg of connection.req([filter], {
+            signal: AbortSignal.timeout(limits.timeout),
+          })) {
+            if (!isCurrent()) return;
+            if (msg[0] === 'EOSE') {
+              ended = true;
+              break;
+            }
+            if (msg[0] === 'EVENT') batch.push(msg[2]);
+            if (batch.length > limit) break;
+          }
+          if (!isCurrent()) return;
+          for (const event of batch)
+            if (!known.has(event.id) && !event.tags?.some(([k, v]) => k === 'k' && v === '30078'))
+              events.set(event.id, event);
+          progress(Math.min(events.size, limits.total));
+          if (!ended) {
+            complete = false;
+            return;
+          }
+          if (batch.length < limit) {
+            checkpoints[relay] = { synced: started };
+            return;
+          }
+          const oldest = Math.min(...batch.map((e) => e.created_at));
+          if (until !== undefined && oldest >= until) break;
+          until = oldest;
+          if (offset + limit >= limits.total) {
+            checkpoints[relay] = {
+              synced: prior?.synced ?? Math.max(0, since),
+              backfill: { until: oldest, started },
+            };
+          }
+        }
+      } catch {
+        /* Incomplete reads must be retried on the next sync. */
+      }
+      complete = false;
+    })
+  );
+  if (events.size > limits.total || !relays.length) complete = false;
+  return {
+    complete,
+    checkpoints: events.size > limits.total ? previous : checkpoints,
+    events: [...events.values()].sort((a, b) => b.created_at - a.created_at).slice(0, limits.total),
+  };
 }

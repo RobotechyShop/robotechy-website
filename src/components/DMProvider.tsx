@@ -1,7 +1,18 @@
-import { useEffect, useState, ReactNode, useCallback, useMemo, useRef } from 'react';
+import { shopConversation, printOwner } from '@/lib/print/owner';
+import {
+  useLayoutEffect,
+  useEffect,
+  useState,
+  ReactNode,
+  useCallback,
+  useMemo,
+  useRef,
+} from 'react';
 import { useMutation } from '@tanstack/react-query';
 import { useCurrentUser } from '@/hooks/useCurrentUser';
 import { useNostr } from '@nostrify/react';
+import { inboxHistory, inboxRelays, type RelayCheckpoints } from '@/lib/dmInbox';
+import { SHOP_QUERY_TIMEOUT_MS, SHOP_RELAYS } from '@/lib/shopRelays';
 import { useAppContext } from '@/hooks/useAppContext';
 import { useNostrPublish } from '@/hooks/useNostrPublish';
 import { useToast } from '@/hooks/useToast';
@@ -13,7 +24,7 @@ import {
   type ProtocolMode,
 } from '@/lib/dmConstants';
 import { NSecSigner, type NostrEvent } from '@nostrify/nostrify';
-import { generateSecretKey } from 'nostr-tools';
+import { generateSecretKey, getEventHash } from 'nostr-tools';
 import type { MessageProtocol } from '@/lib/dmConstants';
 import { MESSAGE_PROTOCOL } from '@/lib/dmConstants';
 import { DMContext, DMContextType, FileAttachment } from '@/contexts/DMContext';
@@ -35,6 +46,7 @@ type MessagesState = Map<string, ParticipantData>;
 interface LastSyncData {
   nip4: number | null;
   nip17: number | null;
+  checkpoints?: RelayCheckpoints;
 }
 
 interface SubscriptionStatus {
@@ -89,6 +101,17 @@ interface NIP17ProcessingResult {
   processedMessage: DecryptedMessage;
   conversationPartner: string;
   sealEvent: NostrEvent; // Return the seal so we can cache it
+}
+
+// Any customer can send a rumor. Validate its shape before rendering the
+// shop's inbox or reading commerce tags, including after a cache restore.
+function validRumor(event: NostrEvent) {
+  return (
+    typeof event?.content === 'string' &&
+    Number.isSafeInteger(event.created_at) &&
+    Array.isArray(event.tags) &&
+    event.tags.every((tag) => Array.isArray(tag) && tag.every((value) => typeof value === 'string'))
+  );
 }
 
 const DM_CONSTANTS = {
@@ -151,9 +174,7 @@ function prepareMessageContent(content: string, attachments: FileAttachment[] = 
 
 /**
  * Commerce rumor tags that carry customer PII / order detail and must NOT be
- * copied onto the optimistic message. Optimistic messages are persisted to the
- * local IndexedDB cache in plaintext (before the encrypted seal arrives), so
- * these would otherwise leak customer data to local storage. The real values
+ * copied onto the optimistic message. Optimistic messages are kept in memory and are never written to the message cache. The real values
  * still ride encrypted inside the NIP-17 gift wrap; the optimistic copy only
  * needs what the UI renders (type/order/amount/status/payment/imeta).
  */
@@ -221,6 +242,36 @@ export function DMProvider({ children, config }: DMProviderProps) {
   const nip4SubscriptionRef = useRef<{ close: () => void } | null>(null);
   const nip17SubscriptionRef = useRef<{ close: () => void } | null>(null);
   const debouncedWriteRef = useRef<NodeJS.Timeout | null>(null);
+
+  // Reset the inbox before rendering a different account. Keep the rest of the
+  // application mounted so signing in does not discard an in-progress print.
+  const [loadedFor, setLoadedFor] = useState(userPubkey);
+  const dmRelays = useRef<string[]>();
+  const cachedWraps = useRef(new Set<string>());
+  const relayCheckpoints = useRef<RelayCheckpoints>({});
+  const currentAccount = useRef(userPubkey);
+  useLayoutEffect(() => {
+    currentAccount.current = userPubkey;
+    return () => {
+      currentAccount.current = undefined;
+      dmRelays.current = undefined;
+      cachedWraps.current = new Set();
+      relayCheckpoints.current = {};
+      if (debouncedWriteRef.current) clearTimeout(debouncedWriteRef.current);
+    };
+  }, [userPubkey]);
+  const isCurrent = useCallback(() => currentAccount.current === userPubkey, [userPubkey]);
+  if (loadedFor !== userPubkey) {
+    setLoadedFor(userPubkey);
+    setMessages(new Map());
+    setLastSync({ nip4: null, nip17: null });
+    setScanProgress({ nip4: null, nip17: null });
+    setSubscriptions({ isNIP4Connected: false, isNIP17Connected: false });
+    setIsLoading(false);
+    setHasInitialLoadCompleted(false);
+    setShouldSaveImmediately(false);
+    setLoadingPhase(LOADING_PHASES.IDLE);
+  }
 
   // ============================================================================
   // Internal Message Sending Mutations
@@ -326,7 +377,7 @@ export function DMProvider({ children, config }: DMProviderProps) {
       // for messages with file attachments and kind 14 for text-only.
       const messageKind = rumorKind ?? (attachments && attachments.length > 0 ? 15 : 14);
 
-      const privateMessage: Omit<NostrEvent, 'id' | 'sig'> = {
+      const rumor = {
         kind: messageKind,
         pubkey: user.pubkey,
         created_at: now,
@@ -334,6 +385,7 @@ export function DMProvider({ children, config }: DMProviderProps) {
         content: messageContent,
       };
 
+      const privateMessage = { ...rumor, id: getEventHash(rumor) };
       // Step 2: Create TWO Kind 13 Seal events (one for recipient, one for myself)
       const recipientSeal: Omit<NostrEvent, 'id' | 'sig'> = {
         kind: 13,
@@ -367,11 +419,15 @@ export function DMProvider({ children, config }: DMProviderProps) {
       // The recipient will decrypt using the gift wrap's pubkey (the random ephemeral key)
       const recipientGiftWrapContent = await recipientRandomSigner.nip44!.encrypt(
         recipientPubkey,
-        JSON.stringify(recipientSeal)
+        JSON.stringify(
+          await user.signer.signEvent({ ...recipientSeal, created_at: randomizeTimestamp(now) })
+        )
       );
       const senderGiftWrapContent = await senderRandomSigner.nip44!.encrypt(
         user.pubkey,
-        JSON.stringify(senderSeal)
+        JSON.stringify(
+          await user.signer.signEvent({ ...senderSeal, created_at: randomizeTimestamp(now) })
+        )
       );
 
       // Sign both gift wraps with random keys and randomized timestamps
@@ -391,58 +447,30 @@ export function DMProvider({ children, config }: DMProviderProps) {
         }),
       ]);
 
-      // Publish both to relays
+      // Confirm the recipient first. A local copy cannot prove delivery.
+      const lists = await nostr
+        .query([{ kinds: [10050], authors: [recipientPubkey, user.pubkey] }], {
+          relays: [...SHOP_RELAYS],
+          signal: AbortSignal.timeout(SHOP_QUERY_TIMEOUT_MS),
+        })
+        .catch(() => []);
+      await nostr.event(recipientGiftWrap, {
+        relays: inboxRelays(lists, recipientPubkey),
+        signal: AbortSignal.timeout(15000),
+      });
       try {
-        const results = await Promise.allSettled([
-          nostr.event(recipientGiftWrap),
-          nostr.event(senderGiftWrap),
-        ]);
-
-        // Check for failures and log detailed errors
-        const recipientResult = results[0];
-        const senderResult = results[1];
-
-        if (recipientResult.status === 'rejected') {
-          console.error('[DM] Failed to publish recipient gift wrap');
-          console.error('[DM] Recipient gift wrap event:', recipientGiftWrap);
-
-          // Try to extract detailed errors from AggregateError
-          const error = recipientResult.reason;
-          if (error && typeof error === 'object' && 'errors' in error) {
-            console.error('[DM] Recipient individual relay errors:', error.errors);
-          } else {
-            console.error('[DM] Recipient error:', error);
-          }
-        }
-
-        if (senderResult.status === 'rejected') {
-          console.error('[DM] Failed to publish sender gift wrap');
-          console.error('[DM] Sender gift wrap event:', senderGiftWrap);
-
-          // Try to extract detailed errors from AggregateError
-          const error = senderResult.reason;
-          if (error && typeof error === 'object' && 'errors' in error) {
-            console.error('[DM] Sender individual relay errors:', error.errors);
-          } else {
-            console.error('[DM] Sender error:', error);
-          }
-        }
-
-        // If both failed, throw error
-        if (recipientResult.status === 'rejected' && senderResult.status === 'rejected') {
-          throw new Error(
-            `Both gift wraps rejected. Recipient: ${recipientResult.reason}, Sender: ${senderResult.reason}`
-          );
-        }
-      } catch (publishError) {
-        console.error('[DM] Publish error:', publishError);
-        throw publishError;
+        await nostr.event(senderGiftWrap, {
+          relays: inboxRelays(lists, user.pubkey),
+          signal: AbortSignal.timeout(15000),
+        });
+      } catch {
+        console.warn('[DM] Recipient delivery confirmed without a sender copy');
       }
 
       return recipientGiftWrap;
     },
     onError: (error) => {
-      console.error('[DM] Failed to send NIP-17 message:', error);
+      console.error('[DM] Failed to send NIP-17 message');
       toast({
         title: 'Failed to send message',
         description: error.message,
@@ -476,14 +504,27 @@ export function DMProvider({ children, config }: DMProviderProps) {
         );
 
         const filters = [
-          { kinds: [4], '#p': [user.pubkey], limit: batchLimit, since: currentSince },
-          { kinds: [4], authors: [user.pubkey], limit: batchLimit, since: currentSince },
+          {
+            kinds: [4],
+            '#p': [user.pubkey],
+            ...(user.pubkey === printOwner() ? {} : { authors: [printOwner()] }),
+            limit: batchLimit,
+            since: currentSince,
+          },
+          {
+            kinds: [4],
+            authors: [user.pubkey],
+            ...(user.pubkey === printOwner() ? {} : { '#p': [printOwner()] }),
+            limit: batchLimit,
+            since: currentSince,
+          },
         ];
 
         try {
           const batchDMs = await nostr.query(filters, {
             signal: AbortSignal.timeout(DM_CONSTANTS.NIP4_QUERY_TIMEOUT),
           });
+          if (!isCurrent()) return [];
           const validBatchDMs = batchDMs.filter(validateDMEvent);
 
           if (validBatchDMs.length === 0) break;
@@ -524,10 +565,11 @@ export function DMProvider({ children, config }: DMProviderProps) {
         }
       }
 
+      if (!isCurrent()) return [];
       setScanProgress((prev) => ({ ...prev, nip4: null }));
       return allMessages;
     },
-    [user, nostr]
+    [user, nostr, isCurrent]
   );
 
   // Load past NIP-17 messages
@@ -535,204 +577,55 @@ export function DMProvider({ children, config }: DMProviderProps) {
     async (sinceTimestamp?: number) => {
       if (!user?.pubkey) return;
 
-      let allNIP17Events: NostrEvent[] = [];
-      let processedMessages = 0;
-
       // Adjust since timestamp to account for NIP-17 timestamp fuzzing (±2 days)
       // We need to query from (lastSync - 2 days) to catch messages with randomized past timestamps
       // This may fetch duplicates, but they're filtered by message ID in addMessageToState
       const TWO_DAYS_IN_SECONDS = 2 * 24 * 60 * 60;
-      let currentSince = sinceTimestamp ? sinceTimestamp - TWO_DAYS_IN_SECONDS : 0;
+      const since = sinceTimestamp ? sinceTimestamp - TWO_DAYS_IN_SECONDS : 0;
+      const lists = await nostr
+        .query([{ kinds: [10050], authors: [user.pubkey] }], {
+          signal: AbortSignal.timeout(SHOP_QUERY_TIMEOUT_MS),
+          relays: [...SHOP_RELAYS],
+        })
+        .catch(() => []);
+      if (!isCurrent()) return;
+      const relays = [
+        ...new Set([
+          ...appConfig.relayMetadata.relays.filter((r) => r.read).map((r) => r.url),
+          ...inboxRelays(lists, user.pubkey),
+        ]),
+      ];
+      dmRelays.current = relays;
 
       setScanProgress((prev) => ({
         ...prev,
         nip17: { current: 0, status: SCAN_STATUS_MESSAGES.NIP17_STARTING },
       }));
 
-      while (processedMessages < DM_CONSTANTS.SCAN_TOTAL_LIMIT) {
-        const batchLimit = Math.min(
-          DM_CONSTANTS.SCAN_BATCH_SIZE,
-          DM_CONSTANTS.SCAN_TOTAL_LIMIT - processedMessages
-        );
-
-        const filters = [
-          { kinds: [1059], '#p': [user.pubkey], limit: batchLimit, since: currentSince },
-        ];
-
-        try {
-          const batchEvents = await nostr.query(filters, {
-            signal: AbortSignal.timeout(DM_CONSTANTS.NIP17_QUERY_TIMEOUT),
-          });
-
-          if (batchEvents.length === 0) break;
-
-          allNIP17Events = [...allNIP17Events, ...batchEvents];
-          processedMessages += batchEvents.length;
-
+      const allNIP17Events = await inboxHistory(
+        nostr,
+        relays,
+        user.pubkey,
+        since,
+        {
+          batch: DM_CONSTANTS.SCAN_BATCH_SIZE,
+          total: DM_CONSTANTS.SCAN_TOTAL_LIMIT,
+          timeout: Math.min(DM_CONSTANTS.NIP17_QUERY_TIMEOUT, 2 * SHOP_QUERY_TIMEOUT_MS),
+        },
+        isCurrent,
+        (current) =>
           setScanProgress((prev) => ({
             ...prev,
-            nip17: {
-              current: allNIP17Events.length,
-              status: `Batch ${Math.floor(processedMessages / DM_CONSTANTS.SCAN_BATCH_SIZE) + 1} complete: ${batchEvents.length} messages`,
-            },
-          }));
-
-          if (batchEvents.length > 0) {
-            const oldestInBatch = Math.min(...batchEvents.map((m) => m.created_at));
-            currentSince = oldestInBatch;
-          }
-
-          if (batchEvents.length < batchLimit) break;
-        } catch (error) {
-          console.error('[DM] NIP-17 Error in batch query:', error);
-          break;
-        }
-      }
-
+            nip17: { current, status: current + ' messages' },
+          })),
+        relayCheckpoints.current,
+        cachedWraps.current
+      );
+      if (!isCurrent()) return;
       setScanProgress((prev) => ({ ...prev, nip17: null }));
       return allNIP17Events;
     },
-    [user, nostr]
-  );
-
-  // Query relays for messages
-  const queryRelaysForMessagesSince = useCallback(
-    async (
-      protocol: MessageProtocol,
-      sinceTimestamp?: number
-    ): Promise<MessageProcessingResult> => {
-      if (protocol === MESSAGE_PROTOCOL.NIP17 && !enableNIP17) {
-        return { lastMessageTimestamp: sinceTimestamp, messageCount: 0 };
-      }
-
-      if (!userPubkey) {
-        return { lastMessageTimestamp: sinceTimestamp, messageCount: 0 };
-      }
-
-      if (protocol === MESSAGE_PROTOCOL.NIP04) {
-        const messages = await loadPastNIP4Messages(sinceTimestamp);
-
-        if (messages && messages.length > 0) {
-          const newState = new Map();
-
-          for (const message of messages) {
-            const isFromUser = message.pubkey === user?.pubkey;
-            const recipientPTag = message.tags?.find(([name]) => name === 'p')?.[1];
-            const otherPubkey = isFromUser ? recipientPTag : message.pubkey;
-
-            if (!otherPubkey || otherPubkey === user?.pubkey) continue;
-
-            const { decryptedContent, error } = await decryptNIP4Message(message, otherPubkey);
-
-            const decryptedMessage: DecryptedMessage = {
-              ...message,
-              content: message.content,
-              decryptedContent: decryptedContent,
-              error: error,
-            };
-
-            const messageAge = Date.now() - message.created_at * 1000;
-            if (messageAge < 5000) {
-              decryptedMessage.clientFirstSeen = Date.now();
-            }
-
-            if (!newState.has(otherPubkey)) {
-              newState.set(otherPubkey, createEmptyParticipant());
-            }
-
-            const participant = newState.get(otherPubkey)!;
-            participant.messages.push(decryptedMessage);
-            participant.hasNIP4 = true;
-          }
-
-          newState.forEach((participant) => {
-            sortAndUpdateParticipantState(participant);
-          });
-
-          mergeMessagesIntoState(newState);
-
-          const currentTime = Math.floor(Date.now() / 1000);
-          setLastSync((prev) => ({ ...prev, nip4: currentTime }));
-
-          const newestMessage = messages.reduce((newest, msg) =>
-            msg.created_at > newest.created_at ? msg : newest
-          );
-          return { lastMessageTimestamp: newestMessage.created_at, messageCount: messages.length };
-        } else {
-          // No new messages, but we still successfully queried relays - update lastSync
-          const currentTime = Math.floor(Date.now() / 1000);
-          setLastSync((prev) => ({ ...prev, nip4: currentTime }));
-          return { lastMessageTimestamp: sinceTimestamp, messageCount: 0 };
-        }
-      } else if (protocol === MESSAGE_PROTOCOL.NIP17) {
-        const messages = await loadPastNIP17Messages(sinceTimestamp);
-
-        if (messages && messages.length > 0) {
-          const newState = new Map();
-
-          for (const giftWrap of messages) {
-            try {
-              const { processedMessage, conversationPartner, sealEvent } =
-                await processNIP17GiftWrap(giftWrap);
-
-              // Skip decryption errors and silently-ignored non-DM gift wraps
-              if (processedMessage.error || processedMessage.ignored) {
-                continue;
-              }
-
-              // Store the seal (kind 13) as-is + add decryptedEvent for inner message access
-              const messageWithAnimation: DecryptedMessage = {
-                ...sealEvent, // Seal fields (kind 13, seal pubkey, encrypted content, etc.)
-                created_at: processedMessage.created_at, // Use real timestamp from inner message
-                decryptedEvent: {
-                  ...processedMessage,
-                  content: processedMessage.decryptedContent,
-                } as NostrEvent,
-                decryptedContent: processedMessage.decryptedContent,
-                originalGiftWrapId: giftWrap.id, // Store gift wrap ID for deduplication
-              };
-
-              // Use real message timestamp for recency check
-              const messageAge = Date.now() - processedMessage.created_at * 1000;
-              if (messageAge < 5000) {
-                messageWithAnimation.clientFirstSeen = Date.now();
-              }
-
-              if (!newState.has(conversationPartner)) {
-                newState.set(conversationPartner, createEmptyParticipant());
-              }
-
-              newState.get(conversationPartner)!.messages.push(messageWithAnimation);
-              newState.get(conversationPartner)!.hasNIP17 = true;
-            } catch (error) {
-              console.error('[DM] Error processing gift wrap from relay:', error);
-            }
-          }
-
-          newState.forEach((participant) => {
-            sortAndUpdateParticipantState(participant);
-          });
-
-          mergeMessagesIntoState(newState);
-
-          const currentTime = Math.floor(Date.now() / 1000);
-          setLastSync((prev) => ({ ...prev, nip17: currentTime }));
-
-          const newestMessage = messages.reduce((newest, msg) =>
-            msg.created_at > newest.created_at ? msg : newest
-          );
-          return { lastMessageTimestamp: newestMessage.created_at, messageCount: messages.length };
-        } else {
-          // No new messages, but we still successfully queried relays - update lastSync
-          const currentTime = Math.floor(Date.now() / 1000);
-          setLastSync((prev) => ({ ...prev, nip17: currentTime }));
-          return { lastMessageTimestamp: sinceTimestamp, messageCount: 0 };
-        }
-      }
-
-      return { lastMessageTimestamp: sinceTimestamp, messageCount: 0 };
-    },
-    [enableNIP17, userPubkey, loadPastNIP4Messages, loadPastNIP17Messages, user]
+    [user, nostr, isCurrent, appConfig.relayMetadata]
   );
 
   // Decrypt NIP-4 message
@@ -901,7 +794,7 @@ export function DMProvider({ children, config }: DMProviderProps) {
       const recipientPTag = event.tags?.find(([name]) => name === 'p')?.[1];
       const otherPubkey = isFromUser ? recipientPTag : event.pubkey;
 
-      if (!otherPubkey || otherPubkey === user.pubkey) return;
+      if (!otherPubkey || !shopConversation(user.pubkey, otherPubkey)) return;
 
       const { decryptedContent, error } = await decryptNIP4Message(event, otherPubkey);
 
@@ -917,23 +810,21 @@ export function DMProvider({ children, config }: DMProviderProps) {
         decryptedMessage.clientFirstSeen = Date.now();
       }
 
+      if (!isCurrent()) return;
       addMessageToState(decryptedMessage, otherPubkey, MESSAGE_PROTOCOL.NIP04);
     },
-    [user, decryptNIP4Message, addMessageToState]
+    [user, decryptNIP4Message, addMessageToState, isCurrent]
   );
 
   // Process NIP-17 Gift Wrap
   const processNIP17GiftWrap = useCallback(
     async (event: NostrEvent): Promise<NIP17ProcessingResult> => {
-      // Application records are queried and verified separately. They must
-      // never enter the chat cache or trigger signer prompts on inbox sync.
-      if (event.tags.some(([k, v]) => k === 'k' && v === '30078')) {
-        return {
-          processedMessage: { ...event, content: '', decryptedContent: '', ignored: true },
-          conversationPartner: event.pubkey,
-          sealEvent: event,
-        };
-      }
+      const ignore = () => ({
+        processedMessage: { ...event, content: '', decryptedContent: '', ignored: true },
+        conversationPartner: event.pubkey,
+        sealEvent: event,
+      });
+      if (event.tags.some(([k, v]) => k === 'k' && v === '30078')) return ignore();
       if (!user?.signer?.nip44) {
         return {
           processedMessage: {
@@ -969,17 +860,13 @@ export function DMProvider({ children, config }: DMProviderProps) {
           };
         }
 
-        // Sender authentication. NOTE: canonical NIP-59 uses a SIGNED kind-13
-        // seal, but this app makes an app-specific choice — its seal is built
-        // without `id`/`sig` (only the gift wrap is signed, with an ephemeral
-        // key). So we do NOT signature-verify the seal (a previous
-        // verifyEvent(sealEvent) here rejected EVERY message). Instead, auth
-        // relies on NIP-44 decrypt + pubkey binding: the seal content is
-        // encrypted with the real sender's key, so it only decrypts when keyed
-        // to the genuine `sealEvent.pubkey` (a forged pubkey fails), and the
-        // rumor↔seal pubkey match below rejects any remaining spoof.
+        // Unwrap only the routing layer of unrelated gift wraps. Support
+        // legacy unsigned seals via NIP-44 sender binding and inner pubkey checks.
+        if (sealEvent.pubkey !== user.pubkey && !shopConversation(user.pubkey, sealEvent.pubkey))
+          return ignore();
         const messageContent = await user.signer.nip44.decrypt(sealEvent.pubkey, sealEvent.content);
         const messageEvent = JSON.parse(messageContent) as NostrEvent;
+        if (!validRumor(messageEvent)) throw new Error('Invalid message format');
 
         // Authenticate the sender: in NIP-59 the seal (kind 13) pubkey is the
         // authenticated sender, so the inner rumor's pubkey MUST match the seal's
@@ -1056,6 +943,14 @@ export function DMProvider({ children, config }: DMProviderProps) {
           conversationPartner = sealEvent.pubkey;
         }
 
+        if (!shopConversation(user.pubkey, conversationPartner)) return ignore();
+        const recipients = messageEvent.tags.filter((t) => t[0] === 'p');
+        if (
+          recipients.length !== 1 ||
+          recipients[0][1] !==
+            (messageEvent.pubkey === user.pubkey ? conversationPartner : user.pubkey)
+        )
+          return ignore();
         return {
           processedMessage: {
             ...messageEvent,
@@ -1089,12 +984,181 @@ export function DMProvider({ children, config }: DMProviderProps) {
     [user]
   );
 
+  // Query relays for messages
+  const queryRelaysForMessagesSince = useCallback(
+    async (
+      protocol: MessageProtocol,
+      sinceTimestamp?: number
+    ): Promise<MessageProcessingResult> => {
+      if (protocol === MESSAGE_PROTOCOL.NIP17 && !enableNIP17) {
+        return { lastMessageTimestamp: sinceTimestamp, messageCount: 0 };
+      }
+
+      if (!userPubkey) {
+        return { lastMessageTimestamp: sinceTimestamp, messageCount: 0 };
+      }
+
+      if (protocol === MESSAGE_PROTOCOL.NIP04) {
+        const messages = await loadPastNIP4Messages(sinceTimestamp);
+
+        if (!isCurrent()) return { lastMessageTimestamp: sinceTimestamp, messageCount: 0 };
+        if (messages && messages.length > 0) {
+          const newState = new Map();
+
+          for (const message of messages) {
+            const isFromUser = message.pubkey === user?.pubkey;
+            const recipientPTag = message.tags?.find(([name]) => name === 'p')?.[1];
+            const otherPubkey = isFromUser ? recipientPTag : message.pubkey;
+
+            if (!otherPubkey || !shopConversation(userPubkey, otherPubkey)) continue;
+
+            const { decryptedContent, error } = await decryptNIP4Message(message, otherPubkey);
+
+            const decryptedMessage: DecryptedMessage = {
+              ...message,
+              content: message.content,
+              decryptedContent: decryptedContent,
+              error: error,
+            };
+
+            const messageAge = Date.now() - message.created_at * 1000;
+            if (messageAge < 5000) {
+              decryptedMessage.clientFirstSeen = Date.now();
+            }
+
+            if (!newState.has(otherPubkey)) {
+              newState.set(otherPubkey, createEmptyParticipant());
+            }
+
+            const participant = newState.get(otherPubkey)!;
+            participant.messages.push(decryptedMessage);
+            participant.hasNIP4 = true;
+          }
+
+          newState.forEach((participant) => {
+            sortAndUpdateParticipantState(participant);
+          });
+
+          if (!isCurrent()) return { lastMessageTimestamp: sinceTimestamp, messageCount: 0 };
+          mergeMessagesIntoState(newState);
+
+          const currentTime = Math.floor(Date.now() / 1000);
+          setLastSync((prev) => ({ ...prev, nip4: currentTime }));
+
+          const newestMessage = messages.reduce((newest, msg) =>
+            msg.created_at > newest.created_at ? msg : newest
+          );
+          return { lastMessageTimestamp: newestMessage.created_at, messageCount: messages.length };
+        } else {
+          // No new messages, but we still successfully queried relays - update lastSync
+          const currentTime = Math.floor(Date.now() / 1000);
+          setLastSync((prev) => ({ ...prev, nip4: currentTime }));
+          return { lastMessageTimestamp: sinceTimestamp, messageCount: 0 };
+        }
+      } else if (protocol === MESSAGE_PROTOCOL.NIP17) {
+        const history = await loadPastNIP17Messages(sinceTimestamp);
+        const messages = history?.events;
+
+        if (!isCurrent()) return { lastMessageTimestamp: sinceTimestamp, messageCount: 0 };
+        if (messages && messages.length > 0) {
+          const newState = new Map();
+
+          for (const giftWrap of messages) {
+            try {
+              const { processedMessage, conversationPartner, sealEvent } =
+                await processNIP17GiftWrap(giftWrap);
+
+              // Skip decryption errors and silently-ignored non-DM gift wraps
+              if (processedMessage.error || processedMessage.ignored) {
+                continue;
+              }
+
+              // Store the seal (kind 13) as-is + add decryptedEvent for inner message access
+              const messageWithAnimation: DecryptedMessage = {
+                ...sealEvent, // Seal fields (kind 13, seal pubkey, encrypted content, etc.)
+                created_at: processedMessage.created_at, // Use real timestamp from inner message
+                decryptedEvent: {
+                  ...processedMessage,
+                  content: processedMessage.decryptedContent,
+                } as NostrEvent,
+                decryptedContent: processedMessage.decryptedContent,
+                originalGiftWrapId: giftWrap.id, // Store gift wrap ID for deduplication
+              };
+
+              // Use real message timestamp for recency check
+              const messageAge = Date.now() - processedMessage.created_at * 1000;
+              if (messageAge < 5000) {
+                messageWithAnimation.clientFirstSeen = Date.now();
+              }
+
+              if (!isCurrent()) return { lastMessageTimestamp: sinceTimestamp, messageCount: 0 };
+              cachedWraps.current.add(giftWrap.id);
+              if (!newState.has(conversationPartner)) {
+                newState.set(conversationPartner, createEmptyParticipant());
+              }
+
+              newState.get(conversationPartner)!.messages.push(messageWithAnimation);
+              newState.get(conversationPartner)!.hasNIP17 = true;
+            } catch (error) {
+              console.error('[DM] Error processing gift wrap from relay:', error);
+            }
+          }
+
+          newState.forEach((participant) => {
+            sortAndUpdateParticipantState(participant);
+          });
+
+          if (!isCurrent()) return { lastMessageTimestamp: sinceTimestamp, messageCount: 0 };
+          mergeMessagesIntoState(newState);
+
+          const currentTime = Math.floor(Date.now() / 1000);
+          if (history)
+            setLastSync((prev) => ({
+              ...prev,
+              nip17: history.complete ? currentTime : prev.nip17,
+              checkpoints: history.checkpoints,
+            }));
+
+          const newestMessage = messages.reduce((newest, msg) =>
+            msg.created_at > newest.created_at ? msg : newest
+          );
+          return { lastMessageTimestamp: newestMessage.created_at, messageCount: messages.length };
+        } else {
+          // No new messages, but we still successfully queried relays - update lastSync
+          const currentTime = Math.floor(Date.now() / 1000);
+          if (history)
+            setLastSync((prev) => ({
+              ...prev,
+              nip17: history.complete ? currentTime : prev.nip17,
+              checkpoints: history.checkpoints,
+            }));
+          return { lastMessageTimestamp: sinceTimestamp, messageCount: 0 };
+        }
+      }
+
+      return { lastMessageTimestamp: sinceTimestamp, messageCount: 0 };
+    },
+    [
+      enableNIP17,
+      userPubkey,
+      loadPastNIP4Messages,
+      loadPastNIP17Messages,
+      user,
+      isCurrent,
+      createEmptyParticipant,
+      decryptNIP4Message,
+      mergeMessagesIntoState,
+      processNIP17GiftWrap,
+      sortAndUpdateParticipantState,
+    ]
+  );
+
   // Process incoming NIP-17 message
   const processIncomingNIP17Message = useCallback(
     async (event: NostrEvent) => {
       if (!user?.pubkey) return;
 
-      if (event.kind !== 1059) return;
+      if (event.kind !== 1059 || cachedWraps.current.has(event.id)) return;
 
       try {
         const { processedMessage, conversationPartner, sealEvent } =
@@ -1133,6 +1197,8 @@ export function DMProvider({ children, config }: DMProviderProps) {
           messageWithAnimation.clientFirstSeen = Date.now();
         }
 
+        if (!isCurrent()) return;
+        cachedWraps.current.add(event.id);
         addMessageToState(messageWithAnimation, conversationPartner, MESSAGE_PROTOCOL.NIP17);
       } catch (error) {
         console.error('[DM] Exception in processIncomingNIP17Message:', {
@@ -1142,7 +1208,7 @@ export function DMProvider({ children, config }: DMProviderProps) {
         nip17ErrorLogger(error as Error);
       }
     },
-    [user, processNIP17GiftWrap, addMessageToState]
+    [user, processNIP17GiftWrap, addMessageToState, isCurrent]
   );
 
   // Start NIP-4 subscription
@@ -1161,8 +1227,18 @@ export function DMProvider({ children, config }: DMProviderProps) {
         }
 
         const filters = [
-          { kinds: [4], '#p': [user.pubkey], since: subscriptionSince },
-          { kinds: [4], authors: [user.pubkey], since: subscriptionSince },
+          {
+            kinds: [4],
+            '#p': [user.pubkey],
+            ...(user.pubkey === printOwner() ? {} : { authors: [printOwner()] }),
+            since: subscriptionSince,
+          },
+          {
+            kinds: [4],
+            authors: [user.pubkey],
+            ...(user.pubkey === printOwner() ? {} : { '#p': [printOwner()] }),
+            since: subscriptionSince,
+          },
         ];
 
         const subscription = nostr.req(filters);
@@ -1226,7 +1302,7 @@ export function DMProvider({ children, config }: DMProviderProps) {
           },
         ];
 
-        const subscription = nostr.req(filters);
+        const subscription = nostr.req(filters, { relays: dmRelays.current });
         let isActive = true;
 
         (async () => {
@@ -1271,7 +1347,7 @@ export function DMProvider({ children, config }: DMProviderProps) {
 
       const cachedStore = await readMessagesFromDB(userPubkey);
 
-      if (!cachedStore || Object.keys(cachedStore.participants).length === 0) {
+      if (!cachedStore || !isCurrent()) {
         return {};
       }
 
@@ -1287,6 +1363,7 @@ export function DMProvider({ children, config }: DMProviderProps) {
 
       // Decrypt each message individually (they're stored in original encrypted form)
       for (const [participantPubkey, participant] of Object.entries(filteredParticipants)) {
+        if (!shopConversation(userPubkey, participantPubkey)) continue;
         const processedMessages = await Promise.all(
           participant.messages.map(async (msg) => {
             // Decrypt based on message kind
@@ -1313,6 +1390,9 @@ export function DMProvider({ children, config }: DMProviderProps) {
                 try {
                   const sealContent = await user.signer.nip44.decrypt(msg.pubkey, msg.content);
                   const decryptedEvent = JSON.parse(sealContent) as NostrEvent;
+                  if (!validRumor(decryptedEvent) || decryptedEvent.pubkey !== msg.pubkey) {
+                    throw new Error('Invalid cached message');
+                  }
 
                   // Keep seal structure but add decryptedEvent for access to inner fields
                   return {
@@ -1351,6 +1431,13 @@ export function DMProvider({ children, config }: DMProviderProps) {
         });
       }
 
+      if (!isCurrent()) return {};
+      relayCheckpoints.current = cachedStore.lastSync?.checkpoints ?? {};
+      for (const participant of newState.values())
+        for (const m of participant.messages) {
+          if (m.originalGiftWrapId && m.decryptedEvent)
+            cachedWraps.current.add(m.originalGiftWrapId);
+        }
       setMessages(newState);
       if (cachedStore.lastSync) {
         setLastSync(cachedStore.lastSync);
@@ -1358,13 +1445,15 @@ export function DMProvider({ children, config }: DMProviderProps) {
 
       return {
         nip4Since: cachedStore.lastSync?.nip4 || undefined,
-        nip17Since: cachedStore.lastSync?.nip17 || undefined,
+        nip17Since: cachedStore.lastSync?.checkpoints
+          ? undefined
+          : cachedStore.lastSync?.nip17 || undefined,
       };
     } catch (error) {
       console.error('[DM] Error loading cached messages:', error);
       return {};
     }
-  }, [userPubkey, enableNIP17, user]);
+  }, [userPubkey, enableNIP17, user, isCurrent]);
 
   // Start message loading
   const startMessageLoading = useCallback(async () => {
@@ -1376,6 +1465,7 @@ export function DMProvider({ children, config }: DMProviderProps) {
     try {
       // ===== PHASE 1: Load cache and show immediately =====
       const { nip4Since, nip17Since } = await loadAllCachedMessages();
+      if (!isCurrent()) return;
 
       // Mark as completed BEFORE releasing isLoading to prevent re-trigger
       setHasInitialLoadCompleted(true);
@@ -1395,6 +1485,7 @@ export function DMProvider({ children, config }: DMProviderProps) {
           : Promise.resolve({ lastMessageTimestamp: undefined, messageCount: 0 }),
       ]);
 
+      if (!isCurrent()) return;
       const totalNewMessages = nip4Result.messageCount + (nip17Result?.messageCount || 0);
       if (totalNewMessages > 0) {
         setShouldSaveImmediately(true);
@@ -1410,12 +1501,14 @@ export function DMProvider({ children, config }: DMProviderProps) {
 
       setLoadingPhase(LOADING_PHASES.READY);
     } catch (error) {
+      if (!isCurrent()) return;
       console.error('[DM] Error in message loading:', error);
       setHasInitialLoadCompleted(true);
       setLoadingPhase(LOADING_PHASES.READY);
       setIsLoading(false);
     }
   }, [
+    isCurrent,
     loadAllCachedMessages,
     queryRelaysForMessagesSince,
     startNIP4Subscription,
@@ -1442,6 +1535,9 @@ export function DMProvider({ children, config }: DMProviderProps) {
       // Clear IndexedDB cache
       const { deleteMessagesFromDB } = await import('@/lib/dmMessageStore');
       await deleteMessagesFromDB(userPubkey);
+      if (!isCurrent()) return;
+      cachedWraps.current.clear();
+      relayCheckpoints.current = {};
 
       // Reset all state
       setMessages(new Map());
@@ -1456,11 +1552,11 @@ export function DMProvider({ children, config }: DMProviderProps) {
       console.error('[DM] Error clearing cache:', error);
       throw error;
     }
-  }, [enabled, userPubkey]);
+  }, [enabled, userPubkey, isCurrent]);
 
   // Main effect to load messages
   useEffect(() => {
-    if (!enabled || !userPubkey || hasInitialLoadCompleted || isLoading) return;
+    if (!enabled || !userPubkey || !printOwner() || hasInitialLoadCompleted || isLoading) return;
     startMessageLoading();
   }, [enabled, userPubkey, hasInitialLoadCompleted, isLoading, startMessageLoading]);
 
@@ -1596,27 +1692,31 @@ export function DMProvider({ children, config }: DMProviderProps) {
         lastSync: {
           nip4: lastSync.nip4,
           nip17: lastSync.nip17,
+          checkpoints: lastSync.checkpoints,
         },
       };
 
       messages.forEach((participant, participantPubkey) => {
         messageStore.participants[participantPubkey] = {
-          messages: participant.messages.map(
-            (msg) =>
-              ({
-                // Store messages in their ORIGINAL ENCRYPTED form
-                // Just strip the decrypted fields (decryptedContent, decryptedEvent)
-                // Keep originalGiftWrapId for NIP-17 deduplication on cache load
-                id: msg.id,
-                pubkey: msg.pubkey,
-                content: msg.content, // Encrypted content (NIP-04 or seal)
-                created_at: msg.created_at,
-                kind: msg.kind, // 4 for NIP-04, 13 for NIP-17
-                tags: msg.tags,
-                sig: msg.sig,
-                ...(msg.originalGiftWrapId && { originalGiftWrapId: msg.originalGiftWrapId }),
-              }) as NostrEvent
-          ),
+          messages: participant.messages
+            .filter((msg) => msg.kind === 4 || msg.kind === 13)
+            .filter((msg) => !msg.id.startsWith('optimistic-'))
+            .map(
+              (msg) =>
+                ({
+                  // Store messages in their ORIGINAL ENCRYPTED form
+                  // Just strip the decrypted fields (decryptedContent, decryptedEvent)
+                  // Keep originalGiftWrapId for NIP-17 deduplication on cache load
+                  id: msg.id,
+                  pubkey: msg.pubkey,
+                  content: msg.content, // Encrypted content (NIP-04 or seal)
+                  created_at: msg.created_at,
+                  kind: msg.kind, // 4 for NIP-04, 13 for NIP-17
+                  tags: msg.tags,
+                  sig: msg.sig,
+                  ...(msg.originalGiftWrapId && { originalGiftWrapId: msg.originalGiftWrapId }),
+                }) as NostrEvent
+            ),
           lastActivity: participant.lastActivity,
           hasNIP4: participant.hasNIP4,
           hasNIP17: participant.hasNIP17,
@@ -1624,12 +1724,6 @@ export function DMProvider({ children, config }: DMProviderProps) {
       });
 
       await writeMessagesToDB(userPubkey, messageStore);
-
-      const currentTime = Math.floor(Date.now() / 1000);
-      setLastSync((prev) => ({
-        nip4: prev.nip4 || currentTime,
-        nip17: prev.nip17 || currentTime,
-      }));
     } catch (error) {
       console.error('[DM] Error writing messages to IndexedDB:', error);
     }
@@ -1668,7 +1762,7 @@ export function DMProvider({ children, config }: DMProviderProps) {
       rumorKind?: number;
       rumorTags?: string[][];
     }) => {
-      if (!enabled) {
+      if (!enabled || !isCurrent()) {
         throw new Error('Direct messaging is not enabled');
       }
 
@@ -1684,6 +1778,8 @@ export function DMProvider({ children, config }: DMProviderProps) {
         throw new Error('You must be logged in to send messages');
       }
 
+      if (!shopConversation(userPubkey, recipientPubkey))
+        throw Error('Only shop conversations are supported');
       // Optimistic message kind: NIP-04 is always kind 4. For NIP-17, mirror the
       // real send (sendNIP17Message): caller override (commerce 16/17), else kind
       // 15 when there's an attachment (so file previews render immediately),
@@ -1736,11 +1832,28 @@ export function DMProvider({ children, config }: DMProviderProps) {
           });
         }
       } catch (error) {
-        console.error(`[DM] Failed to send ${protocol} message:`, error);
+        if (isCurrent())
+          setMessages((prev) => {
+            const thread = prev.get(recipientPubkey);
+            if (!thread) return prev;
+            const entries = thread.messages.filter((m) => m.id !== optimisticId);
+            const next = new Map(prev);
+            const last = entries.at(-1);
+            if (last)
+              next.set(recipientPubkey, {
+                ...thread,
+                messages: entries,
+                lastMessage: last,
+                lastActivity: last.created_at,
+              });
+            else next.delete(recipientPubkey);
+            return next;
+          });
+        console.error(`[DM] Failed to send ${protocol} message`);
         throw error; // Re-throw so caller can handle it
       }
     },
-    [enabled, userPubkey, addMessageToState, sendNIP4Message, sendNIP17Message]
+    [enabled, userPubkey, addMessageToState, sendNIP4Message, sendNIP17Message, isCurrent]
   );
 
   const isDoingInitialLoad =

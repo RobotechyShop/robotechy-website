@@ -27,6 +27,7 @@ export interface MessageStore {
   lastSync: {
     nip4: number | null;
     nip17: number | null;
+    checkpoints?: import('./dmInbox').RelayCheckpoints;
   };
 }
 

@@ -194,3 +194,23 @@ test('subscribe keeps the since cursor monotonic (never moves backwards)', async
     assert.ok(since >= startSince, `since cursor moved backwards: ${since} < ${startSince}`);
   }
 });
+
+test('requires buyer delivery and treats sender-copy failure as non-fatal', async () => {
+  const merchantKey = generateSecretKey();
+  const buyer = getPublicKey(generateSecretKey());
+  const client = new NostrClient(merchantKey, []);
+  client.pubkey = getPublicKey(merchantKey);
+  client.relays = ['wss://example.invalid'];
+  client.getPublishRelays = async () => client.relays;
+  const rumor = {kind:14, tags:[['p',buyer]],content:'Test invoice'};
+  const published = [];
+  client.pool.publish = (_urls, event) => {
+    published.push(event);
+    return published.length === 1 ? [Promise.resolve('ok')] : [Promise.reject(Error('offline'))];
+  };
+  await client.sendGiftWrap(buyer, rumor);
+  assert.equal(published.length, 2);
+  assert.equal(published[1].tags[0][1], client.pubkey);
+  await assert.rejects(client.sendGiftWrap(buyer,rumor));
+  assert.equal(published.length, 3);
+});

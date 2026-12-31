@@ -15,3 +15,14 @@ export function printOwner() {
   }
   return import.meta.env.VITE_TEST_MODE === 'true' ? '' : MERCHANT_PUBKEY;
 }
+
+export function shopConversation(account: string | undefined, partner: string | undefined) {
+  const owner = printOwner();
+  return (
+    !!owner &&
+    !!account &&
+    !!partner &&
+    account !== partner &&
+    (account === owner || partner === owner)
+  );
+}

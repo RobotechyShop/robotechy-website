@@ -118,7 +118,7 @@ export function createOrderTags(
 
   // Add shipping/contact info
   tags.push(['address', formatAddress(shipping)]);
-  tags.push(['email', shipping.email]);
+  if (shipping.email?.trim()) tags.push(['email', shipping.email.trim()]);
 
   if (shipping.phone) {
     tags.push(['phone', shipping.phone]);

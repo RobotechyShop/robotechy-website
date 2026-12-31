@@ -9,23 +9,24 @@ import {
 } from '@/components/ui/sheet';
 import { Button } from '@/components/ui/button';
 import { DMChatArea } from '@/components/dm/DMChatArea';
+import { DMConversationList } from '@/components/dm/DMConversationList';
 import LoginDialog from '@/components/auth/LoginDialog';
 import { useCurrentUser } from '@/hooks/useCurrentUser';
 import { useMessagesDrawer } from '@/hooks/useMessagesDrawer';
-import { MERCHANT_PUBKEY } from '@/hooks/useProducts';
+import { printOwner } from '@/lib/print/owner';
 
 /**
- * Right-side drawer that lets a customer message the shop and read their full
- * conversation history. The thread is scoped to the shop's pubkey and reuses
- * the existing DM stack (`DMChatArea`), which already renders both chat
- * messages (kind 14) and order/receipt commerce cards (kind 16/17).
+ * Customers chat with the shop. The shop can select any customer conversation
+ * or open a specific order directly from My Orders.
  *
  * Mounted once globally by `MessagesDrawerProvider`; opened from the header
  * mail icon and the order-confirmation "Message" button via `useMessagesDrawer`.
  */
 export function MessagesDrawer() {
-  const { isOpen, setIsOpen, focusOrderId } = useMessagesDrawer();
+  const { isOpen, setIsOpen, focusOrderId, customerPubkey, openMessages } = useMessagesDrawer();
   const { user } = useCurrentUser();
+  const isShop = user?.pubkey === printOwner();
+  const partner = isShop ? customerPubkey : printOwner();
   const [showLoginDialog, setShowLoginDialog] = useState(false);
 
   const handleOpenChange = (open: boolean) => {
@@ -43,10 +44,12 @@ export function MessagesDrawer() {
         <SheetHeader className="p-4 border-b">
           <SheetTitle className="flex items-center gap-2">
             <Mail className="h-5 w-5" />
-            Messages
+            {isShop ? 'Shop inbox' : 'Messages'}
           </SheetTitle>
           <SheetDescription className="sr-only">
-            Your conversation with the Robotechy shop, including order and receipt history.
+            {isShop
+              ? 'Customer conversations, orders and receipts.'
+              : 'Your conversation with the Robotechy shop, including order and receipt history.'}
           </SheetDescription>
         </SheetHeader>
 
@@ -71,10 +74,21 @@ export function MessagesDrawer() {
               onLogin={() => setShowLoginDialog(false)}
             />
           </div>
+        ) : !printOwner() ? (
+          <p role="alert">Shop messaging is unavailable.</p>
+        ) : !partner ? (
+          <DMConversationList
+            inbox
+            selectedPubkey={null}
+            onSelectConversation={(pubkey) => openMessages(undefined, pubkey)}
+            className="min-h-0 flex-1 border-0 shadow-none"
+          />
         ) : (
           <div className="flex-1 min-h-0 p-2">
             <DMChatArea
-              pubkey={MERCHANT_PUBKEY}
+              key={user.pubkey + partner}
+              pubkey={partner}
+              onBack={isShop ? () => openMessages() : undefined}
               highlightOrderId={focusOrderId}
               className="h-full border-0 shadow-none"
             />

@@ -64,6 +64,15 @@ const PrivacyPolicy = () => {
             must supply a reply email. Signed-in customers may add one. This email field is excluded
             from saved projects.
           </p>
+          <h3 className="text-xl font-semibold mt-6 mb-3">Shop messages</h3>
+          <p>
+            The customer inbox shows conversations with RobotechyShop. Your signer may need to open
+            the outer envelope of other messages to identify the sender. Selected pictures are
+            resized and converted to JPEG before encrypted upload to Blossom. The shop and the
+            sender receive encrypted access details. Anyone who controls the shop key, including the
+            order service, can decrypt shop messages and projects. Keep sensitive information out of
+            pictures.
+          </p>
           <h3 className="text-xl font-semibold mt-6 mb-3">Order Information</h3>
           <ul className="list-disc pl-6 space-y-2">
             <li>

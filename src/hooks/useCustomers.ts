@@ -1,3 +1,4 @@
+import { useOrderHistory, type Order } from './useOrderHistory';
 import { useMemo } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { useNostr } from '@nostrify/react';
@@ -18,6 +19,7 @@ export interface CustomerProfile {
 }
 
 export interface Customer extends CustomerProfile {
+  orders: Order[];
   projects: SharedPrint[];
   lastActivity: number;
 }
@@ -65,9 +67,10 @@ export function useCustomerProfiles(keys: string[]) {
 }
 
 export function useShopCustomers() {
-  const { messages, loadingPhase } = useDMContext();
+  const { messages, conversations, loadingPhase } = useDMContext();
   const owner = printOwner();
   const projects = usePrintProjects();
+  const orders = useOrderHistory(owner);
   const folders = useMemo(() => {
     const rows = printFolders(messages, owner);
     for (const [key, items] of projects.data?.folders ?? []) {
@@ -75,14 +78,32 @@ export function useShopCustomers() {
     }
     return rows;
   }, [messages, owner, projects.data]);
-  const profiles = useCustomerProfiles(
-    [...folders.keys()].filter((key) => !folders.get(key)?.every((row) => row.guest))
+  const activity = new Map(
+    conversations
+      .filter((c) => /^[0-9a-f]{64}$/.test(c.pubkey) && c.pubkey !== owner)
+      .map((c) => [c.pubkey, c.lastActivity])
   );
-  const customers: Customer[] = [...folders].map(([pubkey, items]) => ({
-    ...(profiles.get(pubkey) ?? { pubkey, npub: '', name: 'Guest', guest: items[0]?.guest }),
-    projects: items,
-    lastActivity: Math.max(...items.map((p) => p.date)),
-  }));
+  const keys = [...new Set([...activity.keys(), ...folders.keys()])];
+  const profiles = useCustomerProfiles(
+    keys.filter((key) => !folders.get(key)?.every((row) => row.guest))
+  );
+  const byBuyer = new Map<string, Order[]>();
+  for (const order of orders) {
+    const group = byBuyer.get(order.buyer) ?? [];
+    group.push(order);
+    byBuyer.set(order.buyer, group);
+  }
+  const customers: Customer[] = keys
+    .map((pubkey) => {
+      const items = folders.get(pubkey) ?? [];
+      return {
+        ...(profiles.get(pubkey) ?? { pubkey, npub: '', name: 'Guest', guest: items[0]?.guest }),
+        projects: items,
+        orders: byBuyer.get(pubkey) ?? [],
+        lastActivity: Math.max(activity.get(pubkey) ?? 0, ...items.map((p) => p.date)),
+      };
+    })
+    .sort((a, b) => b.lastActivity - a.lastActivity);
   return {
     customers,
     loading: projects.isFetching || loadingPhase !== 'ready',
