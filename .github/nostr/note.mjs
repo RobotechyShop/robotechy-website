@@ -72,7 +72,6 @@ export async function publish(note, signer, pool) {
 export async function signAndDeliver(note, signer, pool) {
   const author = note.pubkey;
   const id = getEventHash(note);
-  await signer.connect();
   if ((await signer.getPublicKey()) !== author) throw Error('Wrong shop');
   const signed = JSON.parse(JSON.stringify(await signer.signEvent(note)));
   if (!verifyEvent(signed) || signed.id !== id) throw Error('Signer changed the note');
@@ -87,4 +86,17 @@ export async function signAndDeliver(note, signer, pool) {
   const accepted = results.filter((r) => r.status === 'fulfilled').map((r) => r.value);
   if (accepted.length < 2) throw Error('Insufficient relay acknowledgements');
   return 'https://njump.me/' + neventEncode({ id, author, relays: accepted });
+}
+
+// After the first approval the persistent client key authenticates subsequent runs.
+export async function pairForNotes(signer, pointer, repo) {
+  if (!pointer.secret) return;
+  const label = repo === app ? 'Robotechy app releases' : 'Robotechy website releases';
+  const reply = await signer.sendRequest('connect', [
+    pointer.pubkey,
+    pointer.secret,
+    'sign_event:1',
+    JSON.stringify({ name: label }),
+  ]);
+  if (reply !== 'ack' && reply !== pointer.secret) throw Error('Pairing declined');
 }

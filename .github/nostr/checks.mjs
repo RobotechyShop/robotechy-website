@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { generateSecretKey, getPublicKey, finalizeEvent, getEventHash } from 'nostr-tools/pure';
-import { buildNote, shop, publish, signAndDeliver } from './note.mjs';
+import { buildNote, shop, publish, signAndDeliver, pairForNotes } from './note.mjs';
 
 const web = 'RobotechyShop/robotechy-website';
 const app = 'RobotechyShop/robotechy-app';
@@ -80,4 +80,24 @@ test('require at least two positive relay acknowledgements', async () => {
   }
   await assert.rejects(signAndDeliver(fixture, signer, pool(1)), /Insufficient/);
   assert.match(await signAndDeliver(fixture, signer, pool(2)), /^https:\/\/njump.me\/nevent1/);
+});
+
+test('pair once for public notes only, reject refused connections', async () => {
+  const calls = [];
+  const client = {
+    sendRequest: async (...args) => {
+      calls.push(args);
+      return 'ack';
+    },
+  };
+  const pointer = { pubkey: 'test', secret: 'fixture' };
+  await pairForNotes(client, pointer, app);
+  await pairForNotes(client, { pubkey: 'test' }, app);
+  assert.deepEqual(calls, [
+    [
+      'connect',
+      ['test', 'fixture', 'sign_event:1', JSON.stringify({ name: 'Robotechy app releases' })],
+    ],
+  ]);
+  await assert.rejects(pairForNotes({ sendRequest: async () => 'no' }, pointer, web), /declined/);
 });

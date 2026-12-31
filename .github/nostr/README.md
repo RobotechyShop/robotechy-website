@@ -7,6 +7,8 @@ Each repo needs its own protected GitHub environment named `nostr-releases`. Res
 - `NOSTR_RELEASE_CLIENT_KEY` is a new random Nostr client key encoded as 64 hex characters. Keep the backup in the Robotechy vault.
 - `NOSTR_RELEASE_BUNKER_URI` is the corresponding Amber bunker URI with a secure relay. Treat the URI as a secret.
 
+Use the pairing secret for the first run only. After accepting the connection, replace the URI with the same signer and relay parameters without the secret. Keep the client key unchanged.
+
 Choose RobotechyShop in Amber and check the public key against the storefront. Allow only public key lookup and signing kind 1. Keep approval per note to review the exact text. Never use the merchant private key, the order processor connection or the Zapstore credentials. Revoke this connection in Amber if the client is compromised.
 
 The job requires two relay acknowledgements and links the post in its run summary. If the signer is offline, rerun with the same tag and unchanged release notes. Unchanged input produces the same event ID. Editing highlights before retrying can create a second public post. No test publishes to live relays.

@@ -2,7 +2,7 @@ import { readFileSync, appendFileSync } from 'node:fs';
 import { BunkerSigner, parseBunkerInput } from 'nostr-tools/nip46';
 import { getPublicKey } from 'nostr-tools/pure';
 import { SimplePool } from 'nostr-tools/pool';
-import { buildNote, publish, shop } from './note.mjs';
+import { buildNote, publish, shop, pairForNotes } from './note.mjs';
 
 const env = process.env;
 const log = console.log;
@@ -33,6 +33,7 @@ async function main() {
   try {
     const signer = BunkerSigner.fromBunker(key, pointer, { pool });
     log('Waiting for RobotechyShop in Amber. Approve only the expected public note.');
+    await pairForNotes(signer, pointer, env.GITHUB_REPOSITORY);
     const link = await publish(note, signer, pool);
     appendFileSync(env.GITHUB_STEP_SUMMARY, '[View the RobotechyShop post](' + link + ')\n');
   } finally {
