@@ -28,7 +28,8 @@ const PrivacyPolicy = () => {
               Your browser sends RobotechyShop an encrypted Nostr order (NIP-17) with your public
               key, order number, items, total, delivery details and any contact details or notes you
               provide. It also tries to send a second encrypted message with a readable summary,
-              including your name and prices.
+              including your name and prices. This summary repeats the delivery address, email,
+              phone number and order note you provide.
             </p>
             <p>
               We use your delivery details to check postage, dispatch your order and contact you
@@ -76,9 +77,9 @@ const PrivacyPolicy = () => {
             <p>
               Nostr relays are independent servers that carry messages. Encryption protects the
               contents in transit, but the recipients can read them. Relays can see connection
-              details and some routing information. The custom print enquiry form uses NIP-04. The
-              message is encrypted, but the sender’s and recipient’s public keys and the time of the
-              message are visible to anyone who can read the event.
+              details and some routing information. The custom print enquiry form uses NIP-04. For
+              any NIP-04 message, including an enquiry or support request, the content is encrypted
+              but anyone who can read the event can see both public keys and when it was sent.
             </p>
             <p>
               Public comments and profile information may be copied by anyone. Keep contact
@@ -91,10 +92,14 @@ const PrivacyPolicy = () => {
             <h2>Your browser and other services</h2>
             <p>
               This site uses browser storage for your basket, preferences, sign-in and message
-              history. Cached messages can include public keys, timestamps and order references in
-              plain text. Depending on your sign-in method, this can include a private key. A
-              browser extension or remote signer lets you sign in without entering your private key
-              on the site. Never send us your private key.
+              history. The message cache can store public keys, timestamps, order references,
+              amounts, destination country, shipping option, Lightning invoice and proof of payment
+              in plain text.
+            </p>
+            <p>
+              Depending on how you sign in, the browser may also store your private key. A browser
+              extension or remote signer lets you sign in without entering your private key on the
+              site. Never send us your private key.
             </p>
             <p>
               On a shared device, sign out and clear site data after use. Make sure you can access
