@@ -15,7 +15,7 @@ const PrivacyPolicy = () => {
       <Header />
       <main className="mx-auto max-w-3xl px-4 py-10 sm:px-6 sm:py-14">
         <h1 className="text-3xl font-bold tracking-tight">Privacy Policy</h1>
-        <p className="mt-2 text-sm text-muted-foreground">Last updated 31 December 2026</p>
+        <p className="mt-2 text-sm text-muted-foreground">Policy version of 31 December 2026</p>
         <div className="mt-7 space-y-8 break-words leading-7 [&_h2]:mb-3 [&_h2]:text-xl [&_h2]:font-semibold [&_p+p]:mt-3">
           <p>
             Robotechy runs robotechy.com and is responsible for the information we use to answer
@@ -25,10 +25,10 @@ const PrivacyPolicy = () => {
           <section>
             <h2>What happens when you order</h2>
             <p>
-              Checkout sends RobotechyShop an encrypted Nostr direct message (NIP-17). It includes
-              your Nostr public key, order number, items, prices, delivery choice and any name,
-              address, email, phone number or notes you provide. We also send a readable summary
-              inside an encrypted message.
+              Your browser sends RobotechyShop an encrypted Nostr order (NIP-17) with your public
+              key, order number, items, total, delivery details and any contact details or notes you
+              provide. It also tries to send a second encrypted message with a readable summary,
+              including your name and prices.
             </p>
             <p>
               We use your delivery details to check postage, dispatch your order and contact you
@@ -54,9 +54,9 @@ const PrivacyPolicy = () => {
               The payment file stores order and receipt references, proof of payment, your Nostr
               public key, invoice, amount, payment hash, timestamps and any verification link. We
               exclude the name, delivery address, email, phone and message fields from this file.
-              They remain in the shop’s encrypted messages. Older versions of the payment service
-              also wrote delivery addresses, email addresses and order notes to logs. Copies of
-              those logs may still exist.
+              They remain in the shop’s encrypted messages. Earlier payment service code could write
+              addresses, emails, order notes, partial public keys, order references, amounts and
+              error details to server logs. We have not verified the removal of historical copies.
             </p>
             <p>
               The service uses a two-day window to prevent duplicate processing and a 30-day window
@@ -76,8 +76,9 @@ const PrivacyPolicy = () => {
             <p>
               Nostr relays are independent servers that carry messages. Encryption protects the
               contents in transit, but the recipients can read them. Relays can see connection
-              details and some routing information. Older direct messages (NIP-04) also expose the
-              sender and recipient public keys.
+              details and some routing information. The custom print enquiry form uses NIP-04. The
+              message is encrypted, but the sender’s and recipient’s public keys and the time of the
+              message are visible to anyone who can read the event.
             </p>
             <p>
               Public comments and profile information may be copied by anyone. Keep contact
@@ -90,9 +91,10 @@ const PrivacyPolicy = () => {
             <h2>Your browser and other services</h2>
             <p>
               This site uses browser storage for your basket, preferences, sign-in and message
-              history. Depending on your sign-in method, this can include a private key. A browser
-              extension or remote signer lets you sign in without entering your private key on the
-              site. Never send us your private key.
+              history. Cached messages can include public keys, timestamps and order references in
+              plain text. Depending on your sign-in method, this can include a private key. A
+              browser extension or remote signer lets you sign in without entering your private key
+              on the site. Never send us your private key.
             </p>
             <p>
               On a shared device, sign out and clear site data after use. Make sure you can access
