@@ -55,15 +55,12 @@ const PrivacyPolicy = () => {
               The payment file stores order and receipt references, proof of payment, your Nostr
               public key, invoice, amount, payment hash, timestamps and any verification link. We
               exclude the name, delivery address, email, phone and message fields from this file.
-              They remain in the shop’s encrypted messages. Earlier payment service code could write
-              addresses, emails, order notes, partial public keys, order references, amounts and
-              error details to server logs. We have not verified the removal of historical copies.
+              They remain in the shop’s encrypted messages.
             </p>
             <p>
               The service uses a two-day window to prevent duplicate processing and a 30-day window
-              for invoices so it can check later payments. It prunes older records when it loads or
-              adds records. Files may remain longer between clean-ups. These windows do not apply to
-              messages, logs or backups.
+              for invoices so it can check later payments. It removes expired records the next time
+              it loads or adds records. These windows do not apply to messages, logs or backups.
             </p>
           </section>
 
