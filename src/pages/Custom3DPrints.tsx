@@ -95,7 +95,7 @@ function PrintWorkspace() {
   const ready =
     !loading &&
     !fileError &&
-    (user || validEmail) &&
+    ((user && !email.trim()) || validEmail) &&
     (quote ? quote.fits : notes.trim().length >= 10);
 
   function resetForm() {
@@ -495,24 +495,30 @@ function PrintWorkspace() {
             ) : (
               <>
                 <fieldset disabled={locked} className="space-y-4 border-t pt-4">
-                  {!user && (
-                    <div className="space-y-2">
-                      <Label htmlFor="email">Guest email for replies</Label>
-                      <Input
-                        id="email"
-                        type="email"
-                        required
-                        autoComplete="email"
-                        placeholder="you@example.com"
-                        maxLength={254}
-                        value={email}
-                        onChange={(e) => setEmail(e.target.value)}
-                      />
-                      {email && !validEmail && (
-                        <p className="text-xs text-red-600">Enter a valid email address.</p>
-                      )}
-                    </div>
-                  )}
+                  <div className="space-y-2">
+                    <Label htmlFor="email">
+                      {user ? 'Email for replies (optional)' : 'Guest email for replies'}
+                    </Label>
+                    <Input
+                      id="email"
+                      type="email"
+                      required={!user}
+                      autoComplete="email"
+                      placeholder="you@example.com"
+                      maxLength={254}
+                      value={email}
+                      onChange={(e) => setEmail(e.target.value)}
+                    />
+                    {user && (
+                      <p className="text-xs text-muted-foreground">
+                        Isaac can use this if a Nostr reply doesn’t reach you. Only included when
+                        you submit.
+                      </p>
+                    )}
+                    {email && !validEmail && (
+                      <p className="text-xs text-red-600">Enter a valid email address.</p>
+                    )}
+                  </div>
                   <div className="space-y-2">
                     <Label htmlFor="notes">
                       {model ? 'Notes for Isaac (optional)' : 'Notes or design link'}

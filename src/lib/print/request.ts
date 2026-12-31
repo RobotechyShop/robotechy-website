@@ -34,6 +34,7 @@ export async function prepareRequest(
     user ? 'Reply via Nostr' : 'Guest · Reply by email to ' + guestEmail.parse(email),
     'Filament · ' + filamentName(filament),
   ];
+  if (user && email.trim()) lines.push('Backup email · ' + guestEmail.parse(email));
   if (postage?.country)
     lines.push(
       'Postage · ' +

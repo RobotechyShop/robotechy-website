@@ -108,3 +108,12 @@ it('rejects missing guest contact information before any upload', async () => {
   await expect(prepareRequest(pool, { ...project, email: '' }, upload)).rejects.toThrow();
   expect(upload).not.toHaveBeenCalled();
 });
+it('includes a validated backup email only inside a submitted signed-in quote', async () => {
+  const details = { ...project, user: alice, email: 'alex@example.com', model: undefined };
+  await expect(prepareRequest(pool, { ...details, email: 'invalid' }, upload)).rejects.toThrow();
+  await (
+    await prepareRequest(pool, details, upload)
+  )();
+  expect(nip59.unwrapEvent(envelopes[0], isaac.key).content).toContain(details.email);
+  expect(JSON.stringify(envelopes)).not.toContain(details.email);
+});
