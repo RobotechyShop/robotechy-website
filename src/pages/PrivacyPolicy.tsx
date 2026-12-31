@@ -48,8 +48,9 @@ const PrivacyPolicy = () => {
             </p>
             <p>
               We use Bitcoin Lightning for payments. Our payment provider creates an invoice using
-              the amount and may receive a short order reference. The service checks your payment
-              against that invoice.
+              the amount. If the provider accepts invoice comments, our service may also send up to
+              the first eight characters of your order number. We check your payment against that
+              invoice.
             </p>
             <p>
               The payment file stores order and receipt references, proof of payment, your Nostr
@@ -62,6 +63,12 @@ const PrivacyPolicy = () => {
               for invoices so it can check later payments. It clears expired entries from the
               payment file when it successfully saves a new order, receipt or invoice. These windows
               do not apply to messages, logs or backups.
+            </p>
+            <p>
+              Earlier versions of our order service could include contact or delivery details in
+              diagnostic logs. We have not verified removal of all historical logs and backup
+              copies. You can <MessageShopLink>contact us about a past order</MessageShopLink>{' '}
+              without repeating your address.
             </p>
           </section>
 
