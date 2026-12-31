@@ -96,7 +96,7 @@ test('pair once for public notes only, reject refused connections', async () => 
   assert.deepEqual(calls, [
     [
       'connect',
-      ['test', 'fixture', 'sign_event:1', JSON.stringify({ name: 'Robotechy app releases' })],
+      ['test', 'fixture', 'get_public_key,sign_event:1', JSON.stringify({ name: 'Robotechy app releases' })],
     ],
   ]);
   await assert.rejects(pairForNotes({ sendRequest: async () => 'no' }, pointer, web), /declined/);

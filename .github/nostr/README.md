@@ -2,6 +2,8 @@
 
 Publishing a stable GitHub Release (v1.2.3 or 1.2.3) requests a public Nostr text note from RobotechyShop. Drafts, prereleases, tag pushes, deployment requests and internal builds do not announce. Create a GitHub Release after distribution or deployment succeeds. If a workflow creates the release using the default GitHub token, dispatch **RobotechyShop release note** from main with the exact tag.
 
+Protect release tag creation and updates with a ruleset limited to trusted maintainers. A tag can supply its own workflow. Before granting environment access, verify the workflow revision as well as the release content. Do not configure secrets if these controls are unavailable.
+
 Each repo needs its own protected GitHub environment named `nostr-releases`. Restrict it to release tags and main, and require a trusted reviewer. Configure two environment secrets using a separate Amber connection per repo.
 
 - `NOSTR_RELEASE_CLIENT_KEY` is a new random Nostr client key encoded as 64 hex characters. Keep the backup in the Robotechy vault.

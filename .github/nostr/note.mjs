@@ -95,7 +95,7 @@ export async function pairForNotes(signer, pointer, repo) {
   const reply = await signer.sendRequest('connect', [
     pointer.pubkey,
     pointer.secret,
-    'sign_event:1',
+    'get_public_key,sign_event:1',
     JSON.stringify({ name: label }),
   ]);
   if (reply !== 'ack' && reply !== pointer.secret) throw Error('Pairing declined');
