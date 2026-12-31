@@ -28,7 +28,8 @@
  */
 
 import { isSignedEvent } from './eventArchive.js';
-import { MAX_ORDER_SATS } from './orderParser.js';
+import { destinationCountry, MAX_ORDER_SATS } from './orderParser.js';
+export { destinationCountry };
 
 export const PRODUCT_KIND = 30402;
 export const SHIPPING_OPTION_KIND = 30406;
@@ -272,7 +273,7 @@ const reject = (reason) => ({ ok: false, reason });
  *   - the total is outside 1..MAX_ORDER_SATS
  *   - the buyer's amount differs from ours (beyond the fiat tolerance)
  *
- * @param {{ amount: number, items: Array<{ref: string, quantity: number|null}>, shippingRef?: string }} order
+ * @param {{ amount: number, items: Array<{ref: string, quantity: number|null}>, shippingRef?: string, countryCode?: string|null, address?: string }} order
  * @param {{ listings: Map<string, object>, shippingOptions: Map<string, object> }} catalog - from buildVerifiedCatalog
  * @param {{ merchantPubkey: string, merchantName?: string, rates?: { satsPerGbp: number, satsPerUsd: number, satsPerEur: number } }} opts
  * @returns {{ ok: true, totalSats: number, itemsSats: number, shippingSats: number }
@@ -326,7 +327,7 @@ export function priceOrder(order, catalog, { merchantPubkey, merchantName = 'Rob
 
   /** @type {Array<{ sats: number, fiatSats: number }>} */
   let shippingCandidates;
-  const country = order.countryCode;
+  const country = destinationCountry(order);
   if (order.shippingRef) {
     if (!allowed.includes(order.shippingRef)) {
       return reject('the chosen shipping method is not available for these items');

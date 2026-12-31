@@ -80,7 +80,7 @@ function countryCodeForName(name) {
  * tag, the order is inconsistent and gets null. Without a tag (older clients)
  * an English country name in the address is used.
  */
-function destinationCountry(order) {
+export function destinationCountry(order) {
   const lastSegment = (order.address ?? '').split(',').at(-1) ?? '';
   const fromAddress = lastSegment ? countryCodeForName(lastSegment) : undefined;
   if (order.countryCode) {

@@ -214,12 +214,15 @@ async function priceWithRetry(
   { loadOrderCatalog, getRates, merchantPubkey, sleep, attempts }
 ) {
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    let stage = 'catalogue lookup';
     try {
       const catalog = await loadOrderCatalog(order, nostrClient, merchantPubkey);
+      stage = 'exchange rate lookup';
       const rates = needsExchangeRates(order, catalog) ? await getRates() : undefined;
+      stage = 'price calculation';
       return priceOrder(order, catalog, { merchantPubkey, rates });
     } catch {
-      console.warn(`[Order] Pricing attempt ${attempt}/${attempts} failed`);
+      console.warn(`[Order] Pricing attempt ${attempt}/${attempts} failed during ${stage}`);
       if (attempt < attempts) await sleep(PRICING_RETRY_MS * attempt);
     }
   }
@@ -333,6 +336,7 @@ async function processOrder(
   }
   const amount = priced.totalSats;
   let invoice;
+  let invoiceStage = 'provider request';
   try {
     // Generate the Lightning invoice for the SERVER-computed amount.
     console.log('[Order] Generating invoice');
@@ -342,14 +346,17 @@ async function processOrder(
     // Bind the invoice to the order: its payment hash is what a receipt's
     // preimage must hash to. Refuse an invoice for a different amount (a
     // misbehaving provider).
+    invoiceStage = 'invoice decoding';
     const { paymentHash, amountMsat } = decode(invoice);
     if (amountMsat !== amount * 1000) {
+      invoiceStage = 'provider amount mismatch';
       throw new Error(
         `LNURL provider returned an invoice for ${amountMsat} msats, expected ${amount * 1000}`
       );
     }
     // Must be durable BEFORE the buyer can pay it, or their receipt could never
     // be verified. Throws if it can't be persisted, so nothing is sent.
+    invoiceStage = 'invoice storage';
     store.addInvoice(order.orderId, {
       invoice,
       paymentHash,
@@ -358,7 +365,7 @@ async function processOrder(
       verifyUrl: generated.verify,
     });
   } catch {
-    console.error('[Order] Could not generate invoice');
+    console.error(`[Order] Invoice failed: ${invoiceStage}`);
     // Lightning may have gone down since the last health probe. If a fresh
     // probe agrees, hold the order for retry instead of cancelling it. No
     // invoice record was stored (addInvoice is the last step above), so the
@@ -559,7 +566,13 @@ async function main() {
 
   // Decode merchant nsec
   console.log('\n[Startup] Decoding merchant credentials...');
-  const secretKey = decodeNsec(config.merchantNsec);
+  let secretKey;
+  try {
+    secretKey = decodeNsec(config.merchantNsec);
+  } catch {
+    console.error('[Startup] Invalid merchant credentials');
+    throw new Error('Merchant credential decoding failed');
+  }
 
   // Initialize Nostr client
   console.log('[Startup] Connecting to Nostr relays...');
@@ -594,16 +607,15 @@ async function main() {
       // the process (it would be re-fetched on restart and crash-loop).
       rumor.tags = Array.isArray(rumor.tags) ? rumor.tags.filter(Array.isArray) : [];
       const typeTag = rumor.tags.find((t) => t[0] === 'type');
-      const logFailure = () => console.error('[Nostr] Handler failed for a gift wrap');
 
       if (rumor.kind === ORDER_PROCESS_KIND && typeTag?.[1] === ORDER_MESSAGE_TYPE.ORDER_CREATION) {
         Promise.resolve()
           .then(() => handleOrder(rumor, nostrClient))
-          .catch(logFailure);
+          .catch(() => console.error('[Nostr] Order handler failed'));
       } else if (rumor.kind === PAYMENT_RECEIPT_KIND) {
         Promise.resolve()
           .then(() => handlePaymentReceipt(rumor, nostrClient))
-          .catch(logFailure);
+          .catch(() => console.error('[Nostr] Receipt handler failed'));
       } else {
         console.log('[Nostr] Ignoring non-commerce gift wrap');
       }

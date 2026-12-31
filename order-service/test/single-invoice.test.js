@@ -156,11 +156,13 @@ test('checkout and error logs exclude private order data', async (t) => {
     recheckLightning: async () => true,
   });
   const logs = output.join('\n');
+  assert.match(logs, /Invoice failed: provider request/);
   for (const value of [
     tagValue(order, 'address'), tagValue(order, 'email'), tagValue(order, 'phone'),
     order.content, order.pubkey.slice(0, 8), tagValue(order, 'order').slice(0, 8),
     String(ORDER_SATS), 'invalid-private-amount', 'private-provider-response', FAKE_BOLT11,
   ]) {
+    assert.ok(typeof value === 'string' && value.length > 0);
     assert.ok(!logs.includes(value), 'customer data appeared in service logs');
   }
 });
