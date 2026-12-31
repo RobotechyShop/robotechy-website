@@ -2,7 +2,7 @@ import { useUploadFile } from '@/hooks/useUploadFile';
 import { uploadChatImage } from '@/lib/chatImage';
 import { ChatImage } from './ChatImage';
 import { ImagePlus } from 'lucide-react';
-import { useState, useRef, useEffect, useCallback, memo } from 'react';
+import { useMemo, useState, useRef, useEffect, useCallback, memo } from 'react';
 import { useConversationMessages } from '@/hooks/useConversationMessages';
 import { useDMContext } from '@/hooks/useDMContext';
 import { useCurrentUser } from '@/hooks/useCurrentUser';
@@ -11,6 +11,7 @@ import { genUserName } from '@/lib/genUserName';
 import { MESSAGE_PROTOCOL, PROTOCOL_MODE, type MessageProtocol } from '@/lib/dmConstants';
 import { formatConversationTime, formatFullDateTime } from '@/lib/dmUtils';
 import { parseCommerceAmount } from '@/lib/gammaOrderUtils';
+import { printFolders } from '@/lib/print/inbox';
 import { printOwner } from '@/lib/print/owner';
 import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar';
 import { Button } from '@/components/ui/button';
@@ -365,11 +366,18 @@ export const DMChatArea = ({
   onBack,
   className,
   highlightOrderId,
-  guestEmail,
+  guestEmail: suppliedEmail,
   hideHeader,
 }: DMChatAreaProps) => {
   const { user } = useCurrentUser();
-  const { sendMessage, protocolMode, isLoading } = useDMContext();
+  const { sendMessage, protocolMode, isLoading, messages: threads } = useDMContext();
+  const guestEmail = useMemo(() => {
+    if (suppliedEmail || !pubkey || user?.pubkey !== printOwner()) return suppliedEmail;
+    const conversation = threads.get(pubkey);
+    if (!conversation) return;
+    const items = printFolders(new Map([[pubkey, conversation]]), printOwner()).get(pubkey);
+    return items?.every((item) => item.guest) ? items[0]?.guest : undefined;
+  }, [suppliedEmail, pubkey, user?.pubkey, threads]);
   const { messages, hasMoreMessages, loadEarlierMessages } = useConversationMessages(
     pubkey || '',
     highlightOrderId

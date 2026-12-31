@@ -11,7 +11,7 @@ import {
 import { useMutation } from '@tanstack/react-query';
 import { useCurrentUser } from '@/hooks/useCurrentUser';
 import { useNostr } from '@nostrify/react';
-import { inboxHistory, inboxRelays, type RelayCheckpoints } from '@/lib/dmInbox';
+import { cacheableMessage, inboxHistory, inboxRelays, type RelayCheckpoints } from '@/lib/dmInbox';
 import { SHOP_QUERY_TIMEOUT_MS, SHOP_RELAYS } from '@/lib/shopRelays';
 import { useAppContext } from '@/hooks/useAppContext';
 import { useNostrPublish } from '@/hooks/useNostrPublish';
@@ -448,12 +448,13 @@ export function DMProvider({ children, config }: DMProviderProps) {
       ]);
 
       // Confirm the recipient first. A local copy cannot prove delivery.
-      const lists = await nostr
-        .query([{ kinds: [10050], authors: [recipientPubkey, user.pubkey] }], {
+      const lists = await nostr.query(
+        [{ kinds: [10050], authors: [recipientPubkey, user.pubkey] }],
+        {
           relays: [...SHOP_RELAYS],
           signal: AbortSignal.timeout(SHOP_QUERY_TIMEOUT_MS),
-        })
-        .catch(() => []);
+        }
+      );
       await nostr.event(recipientGiftWrap, {
         relays: inboxRelays(lists, recipientPubkey),
         signal: AbortSignal.timeout(15000),
@@ -464,7 +465,11 @@ export function DMProvider({ children, config }: DMProviderProps) {
           signal: AbortSignal.timeout(15000),
         });
       } catch {
-        console.warn('[DM] Recipient delivery confirmed without a sender copy');
+        toast({
+          title: 'Message sent, but your copy could not be saved',
+          description:
+            'It may disappear from your history after you reload. Avoid sending it twice.',
+        });
       }
 
       return recipientGiftWrap;
@@ -1698,25 +1703,22 @@ export function DMProvider({ children, config }: DMProviderProps) {
 
       messages.forEach((participant, participantPubkey) => {
         messageStore.participants[participantPubkey] = {
-          messages: participant.messages
-            .filter((msg) => msg.kind === 4 || msg.kind === 13)
-            .filter((msg) => !msg.id.startsWith('optimistic-'))
-            .map(
-              (msg) =>
-                ({
-                  // Store messages in their ORIGINAL ENCRYPTED form
-                  // Just strip the decrypted fields (decryptedContent, decryptedEvent)
-                  // Keep originalGiftWrapId for NIP-17 deduplication on cache load
-                  id: msg.id,
-                  pubkey: msg.pubkey,
-                  content: msg.content, // Encrypted content (NIP-04 or seal)
-                  created_at: msg.created_at,
-                  kind: msg.kind, // 4 for NIP-04, 13 for NIP-17
-                  tags: msg.tags,
-                  sig: msg.sig,
-                  ...(msg.originalGiftWrapId && { originalGiftWrapId: msg.originalGiftWrapId }),
-                }) as NostrEvent
-            ),
+          messages: participant.messages.filter(cacheableMessage).map(
+            (msg) =>
+              ({
+                // Store messages in their ORIGINAL ENCRYPTED form
+                // Just strip the decrypted fields (decryptedContent, decryptedEvent)
+                // Keep originalGiftWrapId for NIP-17 deduplication on cache load
+                id: msg.id,
+                pubkey: msg.pubkey,
+                content: msg.content, // Encrypted content (NIP-04 or seal)
+                created_at: msg.created_at,
+                kind: msg.kind, // 4 for NIP-04, 13 for NIP-17
+                tags: msg.tags,
+                sig: msg.sig,
+                ...(msg.originalGiftWrapId && { originalGiftWrapId: msg.originalGiftWrapId }),
+              }) as NostrEvent
+          ),
           lastActivity: participant.lastActivity,
           hasNIP4: participant.hasNIP4,
           hasNIP17: participant.hasNIP17,

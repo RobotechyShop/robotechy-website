@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { describe, expect, it, vi } from 'vitest';
 import type { NPool, NostrEvent } from '@nostrify/nostrify';
-import { inboxHistory } from './dmInbox';
+import { inboxHistory, cacheableMessage } from './dmInbox';
 import { shopConversation, printOwner } from './print/owner';
 import { orderHistory } from '@/hooks/useOrderHistory';
 import { checkImage } from './chatImage';
@@ -138,10 +138,11 @@ it('advances healthy relays separately, resumes capped history and skips cached 
   const first = await history(false);
   expect(first.checkpoints.online.synced).toBeGreaterThan(0);
   expect(first.checkpoints.offline).toBeUndefined();
+  let resumedAt = 0;
   const pool = {
     relay: () => ({
-      async *req([q]: [{ until?: number }]) {
-        for (const t of q.until ? [9] : [10, 9])
+      async *req([q]: [{ until?: number; since: number }]) {
+        for (const t of q.until ? [9] : q.since ? [resumedAt] : [10, 9])
           yield ['EVENT', 'sub', { id: String(t), created_at: t }];
         yield ['EOSE', 'sub'];
       },
@@ -158,6 +159,7 @@ it('advances healthy relays separately, resumes capped history and skips cached 
     () => {}
   );
   expect(capped.checkpoints.busy.backfill?.until).toBe(9);
+  resumedAt = capped.checkpoints.busy.backfill!.started + 1;
   const resumed = await inboxHistory(
     pool,
     ['busy'],
@@ -169,7 +171,14 @@ it('advances healthy relays separately, resumes capped history and skips cached 
     capped.checkpoints,
     new Set(['9'])
   );
-  expect(resumed.events).toEqual([]);
+  expect(resumed.events.map((e) => e.created_at)).toEqual([resumedAt]);
   expect(resumed.checkpoints.busy.backfill).toBeUndefined();
   expect(resumed.complete).toBe(true);
+});
+
+it('retains id-less historical seals while excluding optimistic placeholders', () => {
+  const seal = { kind: 13 };
+  expect([seal, { kind: 13, id: 'optimistic-1' }, { kind: 14 }].filter(cacheableMessage)).toEqual([
+    seal,
+  ]);
 });

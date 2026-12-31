@@ -18,6 +18,11 @@ export function inboxRelays(events: NostrEvent[], pubkey: string) {
   return relays.length ? relays : [...SHOP_RELAYS];
 }
 
+// Legacy unsigned seals may have no id. Keep them and their wrap checkpoint.
+export function cacheableMessage(message: { kind: number; id?: string }) {
+  return (message.kind === 4 || message.kind === 13) && !message.id?.startsWith('optimistic-');
+}
+
 // Checkpoints belong to the encrypted message cache, never to project data.
 // A capped scan resumes at its oldest complete page on the next load.
 export type RelayCheckpoints = Record<
@@ -50,8 +55,17 @@ export async function inboxHistory(
       const start = prior ? Math.max(0, prior.synced - overlap) : since;
       try {
         const connection = pool.relay(relay);
-        for (let offset = 0; offset < limits.total && isCurrent(); offset += limits.batch) {
-          const limit = Math.min(limits.batch, limits.total - offset);
+        // Refresh the newest page before resuming an older cursor. The
+        // checkpoint still covers the original start, so the next normal scan
+        // will revisit the full recent interval, even after a busy backfill.
+        const resume = Boolean(prior?.backfill);
+        for (
+          let offset = resume ? -limits.batch : 0;
+          offset < limits.total && isCurrent();
+          offset += limits.batch
+        ) {
+          const recent = offset < 0;
+          const limit = Math.min(limits.batch, limits.total - Math.max(0, offset));
           const batch: NostrEvent[] = [];
           let ended = false;
           // NPool.query returns partial results on timeouts. Require an actual
@@ -59,9 +73,9 @@ export async function inboxHistory(
           const filter = {
             kinds: [1059],
             '#p': [recipient],
-            since: start,
+            since: recent ? Math.max(0, started - overlap) : start,
             limit,
-            ...(until === undefined ? {} : { until }),
+            ...(recent || until === undefined ? {} : { until }),
           };
           for await (const msg of connection.req([filter], {
             signal: AbortSignal.timeout(limits.timeout),
@@ -79,6 +93,10 @@ export async function inboxHistory(
             if (!known.has(event.id) && !event.tags?.some(([k, v]) => k === 'k' && v === '30078'))
               events.set(event.id, event);
           progress(Math.min(events.size, limits.total));
+          if (recent) {
+            if (!ended || batch.length === limit) complete = false;
+            continue;
+          }
           if (!ended) {
             complete = false;
             return;
