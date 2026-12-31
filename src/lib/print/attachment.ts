@@ -1,7 +1,8 @@
 import { uploadEncrypted, fetchEncrypted } from '@/lib/encryptedAttachment';
 import type { NostrEvent } from '@nostrify/nostrify';
 import { cleanSTL, parseSTL, MAX_BYTES, type Model } from './model';
-import { readModel } from './readModel';
+import type { PrusaSettings } from './prusa';
+import { readModel, processModel } from './readModel';
 
 export async function uploadModel(model: Model, upload: (file: File) => Promise<string[][]>) {
   const plain = cleanSTL(model);
@@ -14,11 +15,13 @@ export async function fetchModel(event: NostrEvent) {
   return readModel(new File([plain], 'design.stl'));
 }
 
-export async function downloadModel(event: NostrEvent) {
-  const model = await fetchModel(event);
+export async function downloadModel(event: NostrEvent, settings?: PrusaSettings) {
+  const file = settings
+    ? await processModel(await fetchEncrypted(event, 'model/stl', MAX_BYTES), settings)
+    : cleanSTL(await fetchModel(event));
   const link = document.createElement('a');
-  link.href = URL.createObjectURL(new Blob([cleanSTL(model)], { type: 'model/stl' }));
-  link.download = 'design.stl';
+  link.href = URL.createObjectURL(new Blob([file], { type: settings ? 'model/3mf' : 'model/stl' }));
+  link.download = settings ? 'design.3mf' : 'design.stl';
   link.click();
   setTimeout(() => URL.revokeObjectURL(link.href), 30000);
 }

@@ -2,28 +2,68 @@ import { useState } from 'react';
 import type { NostrEvent } from '@nostrify/nostrify';
 import { Download } from 'lucide-react';
 import { Button } from '@/components/ui/button';
+import { filamentName } from '@/lib/print/estimate';
+import type { SharedPrint } from '@/lib/print/inbox';
 
-export function ModelDownload({ event }: { event: NostrEvent }) {
-  const [busy, setBusy] = useState(false);
+type Format = 'STL' | '3MF';
+
+export function ModelDownload({
+  event,
+  project,
+}: {
+  event: NostrEvent;
+  project?: Pick<SharedPrint, 'filament' | 'infill'>;
+}) {
+  const [busy, setBusy] = useState<Format>();
   const [failed, setFailed] = useState(false);
-  async function download() {
-    setBusy(true);
+  const settings =
+    project?.filament && project.infill !== undefined
+      ? { filament: filamentName(project.filament), infill: project.infill }
+      : undefined;
+  async function download(format: Format) {
+    if (busy || (!settings && format === '3MF')) return;
+    setBusy(format);
     setFailed(false);
     try {
       const { downloadModel } = await import('@/lib/print/attachment');
-      await downloadModel(event);
+      await downloadModel(event, format === '3MF' ? settings : undefined);
     } catch {
       setFailed(true);
     } finally {
-      setBusy(false);
+      setBusy(undefined);
     }
   }
   return (
-    <div>
-      <Button variant="outline" size="sm" disabled={busy} onClick={download}>
-        <Download />
-        {busy ? 'Checking STL…' : 'Download STL'}
-      </Button>
+    <div className="min-w-0 space-y-1">
+      <div className="flex flex-wrap gap-2">
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          disabled={!!busy}
+          onClick={() => download('STL')}
+        >
+          <Download />
+          {busy === 'STL' ? 'Checking STL…' : 'Download STL'}
+        </Button>
+        {settings && (
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={!!busy}
+            onClick={() => download('3MF')}
+          >
+            <Download />
+            {busy === '3MF' ? 'Building 3MF…' : 'Download 3MF'}
+          </Button>
+        )}
+      </div>
+      {settings && (
+        <p className="max-w-64 text-xs text-muted-foreground">
+          Open the 3MF as a PrusaSlicer project. Check printer and filament profiles before slicing.
+        </p>
+      )}
       {failed && (
         <p role="alert" className="text-xs mt-1">
           Could not retrieve or validate this design.

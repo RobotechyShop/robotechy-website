@@ -2,7 +2,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { NSecSigner, type NostrEvent, type NPool } from '@nostrify/nostrify';
 import { generateSecretKey, getPublicKey, nip19, nip59, verifyEvent } from 'nostr-tools';
-import { defaultFilament } from './estimate';
+import { strFromU8, unzipSync } from 'fflate';
+import { prusaProject } from './prusa';
+import { defaultFilament, filamentName } from './estimate';
 import { cleanSTL, parseSTL, rotate } from './model';
 import { readProjects, shareProject } from './projects';
 import { prepareRequest } from './request';
@@ -156,6 +158,81 @@ describe('encrypted cross-device projects', () => {
       vi.fn(async () => new Response(encrypted))
     );
     expect((await fetchModel(customer[0].file!)).dimensions).toEqual(model.dimensions);
+  });
+  it('exports verified, rotated geometry and only the selected public settings to PrusaSlicer', async () => {
+    await shareProject(relayPool, alice, draft, upload);
+    const saved = (await load(isaac)).folders.get(alice.pubkey)![0];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(encrypted))
+    );
+    const mesh = await fetchModel(saved.file!);
+    const bytes = prusaProject(mesh, {
+      filament: filamentName(saved.filament!),
+      infill: saved.infill!,
+    });
+    const entries = unzipSync(new Uint8Array(bytes));
+    expect(Object.keys(entries).sort()).toEqual(
+      [
+        '[Content_Types].xml',
+        '_rels/.rels',
+        '3D/3dmodel.model',
+        'Metadata/Slic3r_PE.config',
+        'Metadata/Slic3r_PE_model.config',
+      ].sort()
+    );
+    const content = Object.values(entries)
+      .map((part) => strFromU8(part))
+      .join('');
+    for (const value of [
+      draft.notes,
+      draft.name,
+      draft.filename,
+      draft.id,
+      alice.pubkey,
+      isaac.pubkey,
+      saved.file!.content,
+      saved.file!.tags.find((t) => t[0] === 'decryption-key')![1],
+      'source_file',
+      'gcode',
+    ])
+      expect(content).not.toContain(value);
+    const geometry = strFromU8(entries['3D/3dmodel.model']);
+    expect(geometry).toContain('transform="1 0 0 0 1 0 0 0 1 125 105 0"');
+    const vertices = Array.from(
+      geometry.matchAll(/<vertex x="([^"]+)" y="([^"]+)" z="([^"]+)"/g),
+      (m) => m.slice(1).map(Number)
+    );
+    const triangles = Array.from(
+      geometry.matchAll(/<triangle v1="(\d+)" v2="(\d+)" v3="(\d+)"/g),
+      (m) => m.slice(1).map(Number)
+    );
+    expect(vertices).toHaveLength(4);
+    expect(triangles.flat().flatMap((index) => vertices[index])).toEqual(
+      Array.from(model.positions)
+    );
+    const config = strFromU8(entries['Metadata/Slic3r_PE.config']);
+    for (const line of [
+      'bed_shape = 0x0,250x0,250x210,0x210',
+      'filament_colour = #9EFE09',
+      'filament_type = PETG',
+      'filament_settings_id = Prusa PETG Neon Green',
+      'fill_density = 30%',
+      'layer_height = 0.2',
+    ])
+      expect(config).toContain(line);
+  });
+  it('allows only supported settings and converts PLA+ to the generic PLA family', () => {
+    const filament = 'Overture PLA+ Space Grey';
+    const file = prusaProject(model, { filament, infill: 100 });
+    const config = strFromU8(unzipSync(new Uint8Array(file))['Metadata/Slic3r_PE.config']);
+    expect(config).toContain('filament_type = PLA\n');
+    expect(config).toContain('filament_settings_id = ' + filament);
+    expect(config).toContain('fill_density = 100%');
+    expect(() =>
+      prusaProject(model, { filament: filament + '\n; post_process = invalid', infill: 30 })
+    ).toThrow();
+    expect(() => prusaProject(model, { filament, infill: 999 })).toThrow();
   });
   it('separates revisions, owner designs and customer drafts and rejects impersonation', async () => {
     const other = identity();

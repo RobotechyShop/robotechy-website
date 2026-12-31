@@ -47,7 +47,7 @@ function VersionHistory({
               {version.notes && <p className="break-words whitespace-pre-wrap">{version.notes}</p>}
             </div>
             <div className="flex flex-wrap items-center gap-2">
-              {version.file && <ModelDownload event={version.file} />}
+              {version.file && <ModelDownload event={version.file} project={version} />}
               {onOpenVersion && (
                 <button
                   type="button"
