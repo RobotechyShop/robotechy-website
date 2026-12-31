@@ -157,7 +157,11 @@ read-only secrets. It also discovers public inbox relays via NIP-17 and NIP-65. 
 relays overlap the storefront and customer inboxes. The signer must stay online.
 If delivery fails, the worker retries the original payment request for up to
 15 minutes without minting another invoice. A relay acknowledgement does not
-prove that a buyer has read the message.
+prove that a buyer has read the message. The worker persists pending status
+notifications with order references and recipient keys so it can retry after
+restart. It sends an expiry notice if the invoice delivery window closes.
+Inspect unresolved deliveries privately with `node expired.mjs` inside the
+worker. See [deployment and recovery](docs/DEPLOYMENT.adoc) before upgrading.
 
 ## Development
 

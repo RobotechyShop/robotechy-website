@@ -154,6 +154,15 @@ keeps the repo, the tag history and the footer version honest.
 * The worker receives a pinned shop npub, approved relay list, Lightning Address
   and read-only remote signer client secrets. It has no published ports.
 * Share only the payment status directory, read-only on the website.
+  The worker runs as 21031:21031. Before cutover stop the old process, verify the
+  existing volume and its protected backup, and confirm this UID can write the
+  data directory, state file and heartbeat directory. Never start a second
+  processor or attach the private data volume to the web service.
+* After a restart, inspect failed deliveries with `node expired.mjs` inside the
+  worker. Its output includes order references. Keep the output private and
+  reconcile payment state before asking a buyer to retry. If recovery fails,
+  stop the processor, keep checkout unavailable and restore a compatible
+  isolated release with the original state. Never discard pending records.
 * Volume: mount a named volume at `/app/order-service/data` — it holds the
   order-service dedup store (`.processed.json`), which must survive container
   *rebuilds* (not just restarts). Without it, every deploy wipes the store and

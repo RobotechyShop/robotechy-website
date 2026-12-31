@@ -51,3 +51,5 @@ AGENTS.md
 order-service/index.js
 order-service/lib/shopSigner.js
 order-service/lib/nostr.js
+order-service/expired.mjs
+order-service/provision.mjs

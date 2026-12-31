@@ -22,14 +22,22 @@ jobs:
       - name: Verify isolation and unavailable checkout
         run: |
           docker run --rm --network none --read-only --cap-drop ALL shop-worker sh -ec '
-            test "$(id -u)" != 0
+            test "$(id -u):$(id -g)" = 21031:21031
             test ! -e /app/dist
             test ! -e provision.mjs
             test ! -e .env
             node -e "import(\"./lib/shopSigner.js\")"
           '
           if docker run --rm --network none --read-only shop-worker; then exit 1; fi
-          docker run -d --name web --network none shop-web
+          docker volume create heartbeat
+          docker volume create payments
+          docker run --rm --network none -v payments:/app/order-service/data -v heartbeat:/run/payment-status shop-worker sh -ec '
+            test -w /app/order-service/data
+            test -w /run/payment-status
+            echo synthetic > data/test-marker
+          '
+          docker run --rm --network none -v payments:/app/order-service/data shop-worker grep -Fx synthetic data/test-marker
+          docker run -d --name web --network none -v heartbeat:/run/payment-status:ro shop-web
           sleep 5
           docker exec web sh -ec '
             test ! -e /app/order-service/index.js
@@ -38,3 +46,27 @@ jobs:
             node -e "import(\"./order-service/lib/archiver.js\")"
             wget -qO- http://127.0.0.1:3000/payments-status.json | grep unavailable
           '
+      - name: Verify the website receives availability only and fails closed
+        run: |
+          set -eu
+          docker exec web sh -ec 'test ! -e /app/order-service/expired.mjs && ! touch /run/payment-status/should-fail'
+          set_heartbeat() {
+            docker run --rm --network none -v heartbeat:/run/payment-status shop-worker node -e '
+              require("node:fs").writeFileSync(process.env.PAYMENTS_STATUS_PATH, JSON.stringify({
+                lightning:"ok", checkedAt:new Date(Date.now()-Number(process.argv[1])).toISOString(), extra:"never-public"
+              }))' "$1"
+          }
+          check_status() {
+            for retry in $(seq 1 15); do
+              if docker exec web node -e '
+                fetch("http://127.0.0.1:3000/payments-status.json").then(r=>r.json()).then(s=>{
+                  if (Object.keys(s).sort().join()!=="checkedAt,lightning" || s.lightning!==process.argv[1]) process.exit(1)
+                })' "$1"; then return 0; fi
+              sleep 1
+            done
+            return 1
+          }
+          set_heartbeat 0
+          check_status ok
+          set_heartbeat 300000
+          check_status unavailable
