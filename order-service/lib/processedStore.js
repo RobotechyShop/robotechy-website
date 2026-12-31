@@ -111,8 +111,9 @@ export class ProcessedStore {
       console.log(
         `[Store] Loaded ${this.orders.size} order(s), ${this.receipts.size} receipt(s) and ${this.invoices.size} invoice(s) from ${this.filePath}`
       );
-    } catch (error) {
-      console.warn(`[Store] Failed to load processed store (${this.filePath}):`, error.message);
+    } catch {
+      // JSON parse errors can include excerpts from the private store.
+      console.warn('[Store] Failed to load processed store');
     }
   }
 

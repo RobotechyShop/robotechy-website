@@ -1,0 +1,17 @@
+[extend]
+useDefault = true
+
+[[rules]]
+id = "nostr-private-key"
+description = "Nostr private key"
+regex = '''(?i)\bnsec1[023456789acdefghjklmnpqrstuvwxyz]{58}\b'''
+
+[[rules]]
+id = "signer-invitation"
+description = "Nostr signer invitation with a pairing secret"
+regex = '''(?i)(?:bunker|nostrconnect)://[0-9a-f]{64}[^\s"'<>]*[?&]secret=[^&\s"'<>]{8,}'''
+
+[[rules]]
+id = "passie-invitation"
+description = "Passie bridge pairing invitation"
+regex = '''passie:bridge/v1\.[A-Za-z0-9_-]{65,}'''

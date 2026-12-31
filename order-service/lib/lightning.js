@@ -65,7 +65,7 @@ export async function requestInvoice(callback, amountMsats, comment = '', commen
     url.searchParams.set('comment', comment.slice(0, commentAllowed));
   }
 
-  console.log(`[Lightning] Requesting invoice: ${amountMsats} msats`);
+  console.log('[Lightning] Requesting invoice');
 
   const response = await fetch(url.toString());
   if (!response.ok) {
@@ -138,9 +138,7 @@ export async function generateInvoice(lightningAddress, amountSats, orderId) {
     lnurl.commentAllowed
   );
 
-  console.log(
-    `[Lightning] Generated invoice for ${amountSats} sats (Order ${orderId.slice(0, 8)})`
-  );
+  console.log('[Lightning] Generated invoice');
 
   return { invoice: pr, ...(verify ? { verify } : {}) };
 }
