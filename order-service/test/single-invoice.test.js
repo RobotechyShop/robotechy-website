@@ -20,8 +20,8 @@
  * Hermetic: the Lightning provider (`generateInvoice`) is injected as a spy, the
  * relay/publish layer is a fake `nostrClient`, the catalog is a signed fixture
  * (test/helpers/shop.js) priced at fixed rates, and the dedup store is an in-memory
- * stub — so no network is touched and the on-disk `.processed.json` is never read
- * or written.
+ * stub except for one retry test using a fresh temporary store. No network or
+ * production payment records are needed.
  *
  * Runs on Node's built-in test runner (no extra deps): `node --test`.
  */
@@ -29,6 +29,10 @@
 import { test, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { ProcessedStore } from '../lib/processedStore.js';
 
 // `lib/config.js` calls `requireEnv(...)` at import time and `index.js` imports
 // it, so these must be set BEFORE importing index.js. The merchant key is never
@@ -37,7 +41,7 @@ import { randomBytes } from 'node:crypto';
 process.env.MERCHANT_NSEC ||= 'nsec-test-placeholder';
 process.env.LIGHTNING_ADDRESS ||= 'robotechy@example.com';
 
-const { handleOrder } = await import('../index.js');
+const { handleOrder, retryPendingOrders } = await import('../index.js');
 const { memoryStore, merchantPk, orderRumor, RATES, shopCatalog } =
   await import('./helpers/shop.js');
 
@@ -133,6 +137,34 @@ beforeEach(() => {
   nostrClient = buildFakeNostrClient();
   generateInvoiceSpy = buildGenerateInvoiceSpy();
   store = memoryStore();
+});
+
+test('checkout and error logs exclude private order data', async (t) => {
+  const output = [];
+  for (const level of ['log', 'warn', 'error']) {
+    t.mock.method(console, level, (...args) => output.push(args.join(' ')));
+  }
+  const order = buildOrderRumor();
+  order.tags.push(['phone', 'private-phone']);
+  await handleOrder(order, nostrClient, deps());
+  assert.equal(generateInvoiceSpy.calls.length, 1);
+  await handleOrder(order, nostrClient, deps());
+  await handleOrder(orderRumor({ amount: 'invalid-private-amount' }), nostrClient, deps());
+  await handleOrder(buildOrderRumor(), nostrClient, {
+    ...deps(),
+    generateInvoice: async () => { throw new Error('private-provider-response'); },
+    recheckLightning: async () => true,
+  });
+  const logs = output.join('\n');
+  assert.match(logs, /Invoice failed: provider request/);
+  for (const value of [
+    tagValue(order, 'address'), tagValue(order, 'email'), tagValue(order, 'phone'),
+    order.content, order.pubkey.slice(0, 8), tagValue(order, 'order').slice(0, 8),
+    String(ORDER_SATS), 'invalid-private-amount', 'private-provider-response', FAKE_BOLT11,
+  ]) {
+    assert.ok(typeof value === 'string' && value.length > 0);
+    assert.ok(!logs.includes(value), 'customer data appeared in service logs');
+  }
 });
 
 test('generateInvoice is called exactly once for a single order', async () => {
@@ -240,4 +272,93 @@ test('a duplicate order is skipped — no second invoice and no further gift wra
     2,
     'a replayed order must not send any further gift wraps (still just the original card + note)'
   );
+});
+
+test('retries retain only the destination country from the address and keep contact fields off disk', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'checkout-privacy-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'state.json');
+  const order = orderRumor({ amount: ORDER_SATS, country: null });
+  order.tags.push(['phone', 'private-phone'], ['name', 'private-name']);
+  const pending = new Map();
+  const options = { ...deps(), pending, store: new ProcessedStore(file) };
+  await handleOrder(order, nostrClient, { ...options, isLightningHealthy: () => false });
+  const held = pending.get(tagValue(order, 'order'));
+  const sensitive = ['private-phone', 'private-name', tagValue(order, 'email'),
+    tagValue(order, 'address'), order.content];
+  assert.equal(held.countryCode, 'GB', 'legacy country inferred before discarding the address');
+  assert.deepEqual(Object.keys(held).sort(),
+    ['amount', 'buyerPubkey', 'countryCode', 'items', 'orderId', 'shippingRef']);
+  await retryPendingOrders(nostrClient, options);
+  assert.equal(generateInvoiceSpy.calls.length, 1);
+  const raw = readFileSync(file, 'utf8');
+  for (const value of sensitive) {
+    assert.ok(!JSON.stringify(held).includes(value));
+    assert.ok(!raw.includes(value));
+  }
+  const restored = new ProcessedStore(file);
+  assert.ok(restored.getInvoice(tagValue(order, 'order')));
+  await handleOrder(order, nostrClient, { ...options, store: restored });
+  assert.equal(generateInvoiceSpy.calls.length, 1);
+});
+
+test('Lightning down: the order is held, not invoiced and not marked processed', async () => {
+  const order = buildOrderRumor();
+  const pending = new Map();
+  await handleOrder(order, nostrClient, { ...deps(), isLightningHealthy: () => false, pending });
+
+  assert.equal(generateInvoiceSpy.calls.length, 0, 'no invoice while Lightning is down');
+  assert.equal(nostrClient.giftWraps.length, 0, 'nothing sent (no cancellation either)');
+  const orderId = tagValue(order, 'order');
+  assert.equal(store.hasOrder(orderId), false, 'not in the dedup store, so it is retried');
+  assert.equal(pending.size, 1, 'held for retry');
+
+  // Recovery: retrying the held order invoices it exactly once, even if the same
+  // order also arrives again at the same moment.
+  const healthy = { ...deps(), isLightningHealthy: () => true, pending };
+  await Promise.all([
+    retryPendingOrders(nostrClient, healthy),
+    handleOrder(order, nostrClient, healthy),
+  ]);
+
+  assert.equal(pending.size, 0);
+  assert.equal(generateInvoiceSpy.calls.length, 1, 'invoiced exactly once on recovery');
+  assert.equal(giftWrapsOfKind(nostrClient, 16).length, 1);
+  assert.equal(store.hasOrder(orderId), true);
+});
+
+test('Lightning fails mid-order: a failed probe holds the order instead of cancelling it', async () => {
+  const order = buildOrderRumor();
+  const pending = new Map();
+  const failing = async () => {
+    throw new Error('fetch failed');
+  };
+  await handleOrder(order, nostrClient, {
+    ...deps(),
+    generateInvoice: failing,
+    recheckLightning: async () => false,
+    pending,
+  });
+  assert.equal(nostrClient.giftWraps.length, 0, 'no cancellation sent');
+  assert.equal(store.hasOrder(tagValue(order, 'order')), false);
+  assert.equal(pending.size, 1);
+  assert.equal(pending.get(tagValue(order, 'order')).countryCode, 'GB');
+  assert.ok(!JSON.stringify([...pending.values()]).includes(tagValue(order, 'address')));
+});
+
+test('invoice failure while Lightning is healthy still cancels the order', async () => {
+  const order = buildOrderRumor();
+  const pending = new Map();
+  await handleOrder(order, nostrClient, {
+    ...deps(),
+    generateInvoice: async () => {
+      throw new Error('amount below minimum');
+    },
+    recheckLightning: async () => true,
+    pending,
+  });
+  assert.equal(pending.size, 0);
+  const statuses = giftWrapsOfKind(nostrClient, 16);
+  assert.equal(statuses.length, 1);
+  assert.equal(tagValue(statuses[0].rumor, 'status'), 'cancelled');
 });
