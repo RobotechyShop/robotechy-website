@@ -9,6 +9,7 @@ import { finalizeEvent, generateSecretKey, getPublicKey } from 'nostr-tools/pure
 import {
   buildVerifiedCatalog,
   convertToSats,
+  destinationCountry,
   MAX_OVERSTATEMENT,
   MAX_QUANTITY,
   needsExchangeRates,
@@ -297,4 +298,12 @@ test('legacy zones are filtered by country too (no free UK zone for a US buyer)'
   const worldwide = price({ ...us, amount: 75_000 + 31_250 }, catalog);
   assert.equal(worldwide.ok, true);
   assert.equal(worldwide.totalSats, 106_250);
+});
+
+test('direct pricing callers can still supply a legacy country in the address', () => {
+  const parsed = parseOrderEvent(orderRumor({ amount: MEDALLION_UK }));
+  const legacy = { ...parsed, countryCode: undefined, address: 'Sample, United Kingdom' };
+  assert.equal(destinationCountry(legacy), 'GB');
+  assert.deepEqual(priceOrder(legacy, shopCatalog(), opts), priceOrder(parsed, shopCatalog(), opts));
+  assert.equal(destinationCountry({ ...legacy, countryCode: 'US' }), null);
 });
