@@ -7,6 +7,7 @@ import { useDMContext } from '@/hooks/useDMContext';
 import { usePrintProjects } from './usePrintProjects';
 import { printFolders, type SharedPrint } from '@/lib/print/inbox';
 import { printOwner } from '@/lib/print/owner';
+import { SHOP_RELAYS } from '@/lib/shopRelays';
 import { genUserName } from '@/lib/genUserName';
 
 export interface CustomerProfile {
@@ -44,6 +45,7 @@ export function useCustomerProfiles(keys: string[]) {
     retry: false,
     queryFn: async ({ signal }) => {
       const events = await nostr.query([{ kinds: [0], authors }], {
+        relays: [...SHOP_RELAYS],
         signal: AbortSignal.any([signal, AbortSignal.timeout(3000)]),
       });
       const profiles = new Map<string, NostrMetadata>();

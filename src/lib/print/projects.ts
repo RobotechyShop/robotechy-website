@@ -82,24 +82,34 @@ export async function shareProject(
   )
     throw Error('Invalid project account');
   const to = customer ?? owner;
-  const file = project.model ? await uploadModel(project.model, upload) : undefined;
+  const filament = filamentName(project.filament);
+  if (
+    !infillOptions.includes(project.infill) ||
+    !filaments.some((f) => filamentName(f) === filament)
+  )
+    throw Error('Invalid print settings');
+  // Validate all customer input before uploading anything to Blossom.
   const updated = Date.now();
-  const data = {
+  const data = record.omit({ id: true }).parse({
     kind,
     created_at: Math.floor(updated / 1000),
     pubkey: user.pubkey,
-    content: file?.content ?? '',
+    content: '',
     tags: [
       ['d', prefix + z.string().uuid().parse(project.id)],
       ['p', to],
       ['ms', String(updated)],
       ['title', z.string().trim().min(1).max(80).parse(project.name)],
-      ['filament', filamentName(project.filament)],
+      ['filament', filament],
       ['infill', String(project.infill)],
       ['description', project.notes],
-      ...(file?.tags ?? []),
     ],
-  };
+  });
+  if (project.model) {
+    const file = await uploadModel(project.model, upload);
+    data.content = file.content;
+    data.tags.push(...file.tags);
+  }
   const entry = record.parse({ ...data, id: getEventHash(data) });
   // Require acknowledgement for each intended reader. Reusing a project ID
   // makes a retry after partial delivery another version of the same project.
@@ -113,6 +123,9 @@ export async function shareProject(
 async function unwrap(user: Account, event: NostrEvent) {
   if (
     event.kind !== 1059 ||
+    // Ignore obvious non-NIP-44 payloads before prompting the signer.
+    event.content.length < 132 ||
+    !/^[A-Za-z0-9+/]+=*$/.test(event.content) ||
     !event.tags.some(([k, v]) => k === 'p' && v === user.pubkey) ||
     !event.tags.some(([k, v]) => k === 'k' && v === String(kind)) ||
     !verifyEvent(event)
@@ -182,6 +195,7 @@ export async function readProjects(pool: NPool, user: Account, signal: AbortSign
     SHOP_RELAYS.map(async (url) => {
       const relay = pool.relay(url);
       let until: number | undefined;
+      let skippedBoundary = false;
       try {
         for (let page = 0; page < 10; page++) {
           const filter = {
@@ -206,12 +220,19 @@ export async function readProjects(pool: NPool, user: Account, signal: AbortSign
           for (const event of batch) events.set(event.id, event);
           if (!ended) return;
           if (batch.length < 100) {
-            complete++;
+            if (!skippedBoundary) complete++;
             return;
           }
           const oldest = Math.min(...batch.map((e) => e.created_at));
-          if (oldest === until) return;
-          until = oldest;
+          // 'until' is inclusive. Try the boundary twice to gather ties, then
+          // step past a full second while keeping the partial-history warning.
+          if (until !== undefined && oldest >= until) {
+            if (oldest > until || until === 0) return;
+            skippedBoundary = true;
+            until--;
+          } else {
+            until = oldest;
+          }
         }
       } catch {
         /* Allow other relays to serve their copies. */
