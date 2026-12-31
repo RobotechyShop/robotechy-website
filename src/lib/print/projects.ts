@@ -104,7 +104,7 @@ export async function shareProject(
   // Require acknowledgement for each intended reader. Reusing a project ID
   // makes a retry after partial delivery another version of the same project.
   const envelopes = [];
-  for (const target of new Set([user.pubkey, to])) envelopes.push(await wrap(user, target, entry));
+  for (const target of new Set([to, user.pubkey])) envelopes.push(await wrap(user, target, entry));
   for (const event of envelopes)
     await pool.event(event, { relays: [...SHOP_RELAYS], signal: ttl() });
   return updated;

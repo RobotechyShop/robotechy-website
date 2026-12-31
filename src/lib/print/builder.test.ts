@@ -160,6 +160,8 @@ describe('encrypted cross-device projects', () => {
   it('separates revisions, owner designs and customer drafts and rejects impersonation', async () => {
     const other = identity();
     await shareProject(relayPool, isaac, draft, upload, alice.pubkey);
+    expect(envelopes[0].tags[0][1]).toBe(alice.pubkey);
+    expect(envelopes[1].tags[0][1]).toBe(isaac.pubkey);
     await shareProject(relayPool, isaac, draft, upload);
     expect((await load(alice)).folders.get(alice.pubkey)?.[0].type).toBe('From Isaac');
     expect((await load(isaac)).folders.size).toBe(2);
