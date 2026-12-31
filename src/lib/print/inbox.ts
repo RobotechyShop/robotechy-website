@@ -8,6 +8,7 @@ import { printOwner } from './owner';
 export interface SharedPrint {
   id: string;
   projectId?: string;
+  previous?: SharedPrint[];
   name: string;
   date: number;
   type: 'Draft' | 'Print request' | 'From Isaac' | 'Sent to customer';
@@ -94,6 +95,7 @@ export function printFolders(messages: DMContextType['messages'], account: strin
 export function sharedRow(item: SharedPrint) {
   return {
     id: item.id,
+    previous: item.previous,
     name: item.name,
     type: item.type,
     updated: item.date * 1000,

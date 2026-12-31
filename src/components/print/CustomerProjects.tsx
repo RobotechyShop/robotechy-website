@@ -26,14 +26,22 @@ import { shareProject } from '@/lib/print/projects';
 import { useQueryClient } from '@tanstack/react-query';
 import { ModelDownload } from './ModelDownload';
 
-function SendProject({ customer, latest }: { customer: string; latest?: SharedPrint }) {
+function SendProject({
+  customer,
+  latest,
+  revision,
+}: {
+  customer: string;
+  latest?: SharedPrint;
+  revision?: SharedPrint;
+}) {
   const { user } = useCurrentUser();
   const { nostr } = useNostr();
   const { mutateAsync: upload } = useUploadFile({ ephemeral: true });
   const client = useQueryClient();
   const [file, setFile] = useState<File>();
   const [projectId, setProjectId] = useState(() => crypto.randomUUID());
-  const [name, setName] = useState('');
+  const [name, setName] = useState(revision?.name ?? '');
   const [notes, setNotes] = useState('');
   const [filament, setFilament] = useState(latest?.filament ?? defaultFilament);
   const [infill, setInfill] = useState(latest?.infill ?? 15);
@@ -58,7 +66,7 @@ function SendProject({ customer, latest }: { customer: string; latest?: SharedPr
             nostr,
             user,
             {
-              id: projectId,
+              id: revision?.projectId ?? projectId,
               name: name.trim(),
               filename: file.name,
               model,
@@ -73,7 +81,7 @@ function SendProject({ customer, latest }: { customer: string; latest?: SharedPr
           setSent(name.trim());
           form.reset();
           setFile(undefined);
-          setName('');
+          setName(revision?.name ?? '');
           setNotes('');
         } catch (err) {
           setError(
@@ -96,10 +104,10 @@ function SendProject({ customer, latest }: { customer: string; latest?: SharedPr
             onChange={(e) => {
               const next = e.target.files?.[0];
               setFile(next);
-              setProjectId(crypto.randomUUID());
+              if (!revision) setProjectId(crypto.randomUUID());
               setSent('');
               setError('');
-              setName(next?.name.replace(/\.stl$/i, '').slice(0, 80) ?? '');
+              if (!revision) setName(next?.name.replace(/\.stl$/i, '').slice(0, 80) ?? '');
             }}
           />
         </label>
@@ -140,12 +148,17 @@ function SendProject({ customer, latest }: { customer: string; latest?: SharedPr
           <Textarea maxLength={1500} value={notes} onChange={(e) => setNotes(e.target.value)} />
         </label>
         <p className="text-muted-foreground">
-          Sends a separate encrypted copy to this customer’s My projects. Their original stays
-          unchanged.
+          {revision
+            ? 'Adds an encrypted version to this project in My Projects. The original stays in version history.'
+            : 'Sends a new encrypted project to this customer’s My Projects.'}
         </p>
         <Button disabled={!file || !name.trim()}>
           <Send />
-          {busy ? 'Checking and sending…' : 'Send project to customer'}
+          {busy
+            ? 'Checking and sending…'
+            : revision
+              ? 'Send revision to customer'
+              : 'Send project to customer'}
         </Button>
       </fieldset>
       {error && (
@@ -164,22 +177,27 @@ function SendProject({ customer, latest }: { customer: string; latest?: SharedPr
 
 function SendDialog({ customer, project }: { customer: Customer; project?: SharedPrint }) {
   if (customer.guest) return null;
+  const revision = project?.projectId ? project : undefined;
   const defaults = project?.filament ? project : customer.projects.find((item) => item.filament);
   return (
     <Dialog>
       <DialogTrigger asChild>
         <Button size="sm" variant={project ? 'outline' : 'default'}>
           <Send />
-          Send project
+          {revision ? 'Upload revision' : 'Send new project'}
         </Button>
       </DialogTrigger>
       <DialogContent className="max-sm:max-w-[94vw] max-h-[90dvh] overflow-y-auto grid-cols-[minmax(0,1fr)]">
         <DialogHeader>
-          <DialogTitle>Send project</DialogTitle>
-          <DialogDescription>Check the recipient before sending a separate copy.</DialogDescription>
+          <DialogTitle>{revision ? 'Upload revision' : 'Send new project'}</DialogTitle>
+          <DialogDescription className="break-words">
+            {revision
+              ? `Check the customer and project before revising “${revision.name}”.`
+              : 'Check the recipient before sending a new project.'}
+          </DialogDescription>
         </DialogHeader>
         <CustomerIdentity customer={customer} />
-        <SendProject customer={customer.pubkey} latest={defaults} />
+        <SendProject customer={customer.pubkey} latest={defaults} revision={revision} />
       </DialogContent>
     </Dialog>
   );
@@ -210,7 +228,9 @@ export function ShopProjectList({
             actions: (
               <>
                 {item.file && <ModelDownload event={item.file} />}
-                {!individual && <SendDialog customer={customer} project={item} />}
+                {(!individual || item.projectId) && (
+                  <SendDialog customer={customer} project={item} />
+                )}
               </>
             ),
           }))
@@ -243,7 +263,7 @@ export function CustomerProjects() {
         <DialogHeader>
           <DialogTitle>Customer projects</DialogTitle>
           <DialogDescription>
-            Latest encrypted projects and submitted requests. Only a print request asks for a quote.
+            Review versions and upload revisions. Only a print request asks for a quote.
           </DialogDescription>
         </DialogHeader>
         <AllProjects />

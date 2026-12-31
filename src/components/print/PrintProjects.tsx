@@ -100,7 +100,7 @@ export function PrintProjects({
         filename: model ? 'design.stl' : '',
         notes: item.notes,
         owner,
-        id: item.type === 'From Isaac' ? crypto.randomUUID() : item.projectId!,
+        id: item.projectId!,
         filament: item.filament!,
         infill: item.infill!,
         updated: item.date * 1000,
@@ -150,7 +150,7 @@ export function PrintProjects({
                 ? owner === printOwner()
                   ? 'Save a private project to the RobotechyShop account.'
                   : 'Isaac at RobotechyShop can open and download your saved model and see your project name, settings and notes. Saving does not request a print or send a chat message.'
-                : 'Your latest saved designs and separate revisions from Isaac.'}
+                : 'Open a saved design or choose an earlier version. Saving adds a version. Save as new creates a separate project.'}
             </DialogDescription>
           </DialogHeader>
           {dialog === 'save' ? (
@@ -197,6 +197,8 @@ export function PrintProjects({
                 )
               )}
               <ProjectList
+                onOpenVersion={open}
+                busy={busy}
                 empty={
                   projects.isFetching || projects.isError || projects.data?.partial
                     ? null

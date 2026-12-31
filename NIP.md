@@ -28,10 +28,16 @@ to itself. The inner tags contain `title`, `description`, `filament`,
 kind 15 when a file exists. Content is the encrypted blob URL or empty.
 Verify both signatures and the inner hash and author before displaying.
 
-The outer 1059 events are regular events. Group by author, recipient and
-project ID. Prefer the greatest milliseconds value then the lower event ID.
-Save as new and shop revisions allocate fresh IDs. Previous envelopes and
-files can remain on third-party services. The UI shows the latest available
-version and requires at least one relay acknowledgment per recipient.
+The outer 1059 events are regular events. Group verified records by customer
+public key and project UUID across both authors. The customer is the other
+party in a shop exchange, or the shop itself for its own designs. Keep each
+distinct inner event ID once. Order versions by decreasing milliseconds,
+then increasing inner event ID. The newest available version heads the list.
+The history shows previous versions still available from the relays.
+
+Opening and saving any version or uploading a shop revision keeps the project
+UUID. Save as new and Send new project allocate fresh IDs. Encrypted envelopes
+and files can remain on third-party services or become unavailable. Publishing
+requires at least one relay acknowledgment per recipient.
 No public or unencrypted fallback is used. Old experimental local drafts are
 not automatically uploaded or deleted.

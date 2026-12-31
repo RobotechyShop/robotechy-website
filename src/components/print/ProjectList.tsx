@@ -5,7 +5,8 @@ import { Input } from '@/components/ui/input';
 import { Badge } from '@/components/ui/badge';
 import { CustomerIdentity } from '@/components/customers/CustomerIdentity';
 import { customerSearchText, type CustomerProfile } from '@/hooks/useCustomers';
-import type { SharedPrint } from '@/lib/print/inbox';
+import { sharedRow, type SharedPrint } from '@/lib/print/inbox';
+import { ModelDownload } from './ModelDownload';
 
 interface ProjectRow {
   id: string;
@@ -15,28 +16,84 @@ interface ProjectRow {
   description: string;
   notes?: string;
   customer?: CustomerProfile;
+  previous?: SharedPrint[];
   actions: ReactNode;
 }
 
-export function ProjectList({ rows, empty }: { rows: ProjectRow[]; empty: ReactNode }) {
+interface VersionActions {
+  onOpenVersion?: (version: SharedPrint) => void;
+  busy?: boolean;
+}
+
+function VersionHistory({
+  previous,
+  onOpenVersion,
+  busy,
+}: VersionActions & { previous: SharedPrint[] }) {
+  return (
+    <details className="min-w-0 sm:col-span-2 rounded-lg border text-sm">
+      <summary className="cursor-pointer px-3 py-2 font-medium">
+        Version history · {previous.length} earlier {previous.length === 1 ? 'version' : 'versions'}
+      </summary>
+      <ol className="divide-y border-t">
+        {previous.map((version) => (
+          <li key={version.id} className="p-3 flex gap-3 flex-wrap items-center justify-between">
+            <div className="min-w-0 flex-1 basis-52 space-y-1">
+              <p className="font-semibold break-words">{version.name}</p>
+              <p className="text-xs text-muted-foreground">
+                {version.type} · {new Date(version.date * 1000).toLocaleString('en-GB')}
+              </p>
+              <p>{sharedRow(version).description}</p>
+              {version.notes && <p className="break-words whitespace-pre-wrap">{version.notes}</p>}
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {version.file && <ModelDownload event={version.file} />}
+              {onOpenVersion && (
+                <button
+                  type="button"
+                  className="underline py-2"
+                  disabled={busy}
+                  onClick={() => onOpenVersion(version)}
+                >
+                  Open version
+                </button>
+              )}
+            </div>
+          </li>
+        ))}
+      </ol>
+    </details>
+  );
+}
+
+export function ProjectList({
+  rows,
+  empty,
+  onOpenVersion,
+  busy,
+}: VersionActions & { rows: ProjectRow[]; empty: ReactNode }) {
   const [query, setQuery] = useState('');
   const [type, setType] = useState('');
   const [customer, setCustomer] = useState('');
   const customers = new Map<string, CustomerProfile>();
   for (const row of rows) if (row.customer) customers.set(row.customer.pubkey, row.customer);
-  const types = [...new Set(rows.map((row) => row.type))];
+  const types = [
+    ...new Set(rows.flatMap((row) => [row.type, ...(row.previous ?? []).map((p) => p.type)])),
+  ];
   const term = query.trim().toLowerCase();
   const results = rows
-    .filter(
-      (row) =>
-        (!type || row.type === type) &&
-        (!customer || row.customer?.pubkey === customer) &&
+    .filter((row) => {
+      if (customer && row.customer?.pubkey !== customer) return false;
+      const identity = row.customer && customerSearchText(row.customer);
+      const matches = (entry: Pick<ProjectRow, 'type' | 'name' | 'description' | 'notes'>) =>
+        (!type || entry.type === type) &&
         (!term ||
-          [row.name, row.description, row.notes, row.customer && customerSearchText(row.customer)]
+          [entry.name, entry.description, entry.notes, identity]
             .join(' ')
             .toLowerCase()
-            .includes(term))
-    )
+            .includes(term));
+      return matches(row) || row.previous?.some((p) => matches(sharedRow(p)));
+    })
     .sort((a, b) => b.updated - a.updated);
   if (!rows.length)
     return (
@@ -149,6 +206,9 @@ export function ProjectList({ rows, empty }: { rows: ProjectRow[]; empty: ReactN
                 ))}
             </div>
             <div className="flex flex-wrap gap-2 items-center sm:justify-end">{row.actions}</div>
+            {!!row.previous?.length && (
+              <VersionHistory previous={row.previous} busy={busy} onOpenVersion={onOpenVersion} />
+            )}
           </li>
         ))}
       </ul>
