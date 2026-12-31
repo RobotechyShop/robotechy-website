@@ -140,12 +140,12 @@ async function unwrap(user: Account, event: NostrEvent) {
     return;
   const id = z.string().uuid().parse(tag(data, 'd').slice(prefix.length));
   const date = Number(tag(data, 'ms'));
+  if (date > Date.now() + 300000) throw new Error('Project clock out of sync');
   const filament = filaments.find((f) => filamentName(f) === tag(data, 'filament'));
   const infill = Number(tag(data, 'infill'));
   if (
     !Number.isSafeInteger(date) ||
     date < 0 ||
-    date > Date.now() + 300000 ||
     Math.floor(date / 1000) !== data.created_at ||
     !filament ||
     !infillOptions.includes(infill) ||

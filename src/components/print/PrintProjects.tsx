@@ -84,6 +84,7 @@ export function PrintProjects({
       const id = copy || !saved ? nextId.current : saved.id;
       const data = { ...draft, id, name: name.trim() };
       const updated = await shareProject(nostr, user, data, upload);
+      nextId.current = '';
       onSaved({ ...data, owner, updated });
       setNotice('Project saved');
     }, 'Could not confirm every copy. Some copies may have arrived. Check your signer and connection, then retry.');
@@ -92,6 +93,7 @@ export function PrintProjects({
     if (dirty && !window.confirm('Discard unsaved changes and open this project?')) return;
     void run(async () => {
       const model = item.file ? await fetchModel(item.file) : undefined;
+      nextId.current = '';
       onOpen({
         model,
         name: item.name,
@@ -126,7 +128,7 @@ export function PrintProjects({
       <Button
         disabled={disabled || busy || saveDisabled || (!draft.model && !draft.notes.trim())}
         onClick={() => {
-          nextId.current = crypto.randomUUID();
+          nextId.current ||= crypto.randomUUID();
           setName(saved?.name ?? draft.filename.replace(/\.stl$/i, '').slice(0, 80));
           setError('');
           setDialog('save');

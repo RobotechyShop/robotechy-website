@@ -9,8 +9,11 @@ export function inboxRelays(events: NostrEvent[], pubkey: string) {
   // The shop owner currently has no dedicated inbox list. Use the same
   // relays the storefront listens on until he publishes one.
   if (!list) return [...SHOP_RELAYS];
-  return list.tags
-    .filter(([name, url]) => name === 'relay' && /^wss:\/\//i.test(url))
+  const relays = list.tags
+    .filter(
+      ([name, url]) => name === 'relay' && URL.canParse(url) && new URL(url).protocol === 'wss:'
+    )
     .map(([, url]) => url)
     .slice(0, 10);
+  return relays.length ? relays : [...SHOP_RELAYS];
 }

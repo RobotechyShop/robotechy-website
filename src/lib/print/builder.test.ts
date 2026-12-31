@@ -209,3 +209,14 @@ describe('encrypted cross-device projects', () => {
     ).rejects.toThrow();
   });
 });
+it('falls back to shop relays for an unusable inbox list', async () => {
+  const { inboxRelays } = await import('../dmInbox');
+  const { SHOP_RELAYS } = await import('../shopRelays');
+  const list = await isaac.signer.signEvent({
+    kind: 10050,
+    created_at: 1,
+    tags: [['relay', 'wss://']],
+    content: '',
+  });
+  expect(inboxRelays([list], isaac.pubkey)).toEqual(SHOP_RELAYS);
+});
