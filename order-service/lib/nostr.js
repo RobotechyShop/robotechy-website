@@ -208,59 +208,39 @@ export class NostrClient {
    *   wrap can carry a timestamp older than the newest one already seen.
    * @returns {() => void} - Unsubscribe function
    */
-  subscribe(filter, onEvent, intervalMs = 5000, sinceLookbackSeconds = 0) {
-    console.log(`[Nostr] Polling for ${JSON.stringify(filter)} every ${intervalMs}ms`);
-
-    const seenEvents = new Set();
-    let isRunning = true;
-    let currentSince = filter.since || Math.floor(Date.now() / 1000);
-
+  subscribe(filter, onEvent, intervalMs = 5000, sinceLookbackSeconds = 0, store) {
+    const batch = new InboxBatch(store);
+    let running = true,
+      timer,
+      active;
+    let since = filter.since || Math.floor(Date.now() / 1000);
     const poll = async () => {
-      if (!isRunning) return;
-
       try {
-        const events = await this.pool.querySync(this.relays, {
-          ...filter,
-          since: currentSince,
-        });
-
+        const events = await this.pool.querySync(
+          this.relays,
+          { ...filter, since },
+          { maxWait: 8000 }
+        );
+        if (!running) return;
+        await batch.run(events, onEvent, () => running);
+        const now = Math.floor(Date.now() / 1000);
         for (const event of events) {
-          if (!seenEvents.has(event.id)) {
-            try {
-              await onEvent(event);
-              seenEvents.add(event.id);
-            } catch {
-              // A timeout doesn't establish that the envelope is invalid.
-              console.warn('[Nostr] Signer unavailable, retrying envelope next poll');
-              throw new Error('Incomplete inbox scan');
-            }
-          }
-        }
-
-        // Update since to avoid re-fetching old events, keeping a lookback buffer
-        // so randomized-timestamp gift wraps aren't missed (deduped by id below).
-        // Keep the cursor monotonic: NIP-59 randomizes created_at up to 2 days in
-        // the past, so `maxCreatedAt - lookback` is often OLDER than the current
-        // cursor; never move backwards or the query window re-expands every poll.
-        if (events.length > 0) {
-          const maxCreatedAt = Math.max(...events.map((e) => e.created_at));
-          currentSince = Math.max(currentSince, maxCreatedAt - sinceLookbackSeconds);
+          if (Number.isSafeInteger(event.created_at))
+            since = Math.max(since, Math.min(now, event.created_at) - sinceLookbackSeconds);
         }
       } catch {
-        console.warn('[Nostr] Relay poll failed');
+        console.warn('[Nostr] Relay poll incomplete');
       }
-
-      if (isRunning) {
-        setTimeout(poll, intervalMs);
-      }
+      if (running)
+        timer = setTimeout(() => {
+          active = poll();
+        }, intervalMs);
     };
-
-    // Start polling
-    poll();
-
+    active = poll();
     return () => {
-      console.log('[Nostr] Stopping poll');
-      isRunning = false;
+      running = false;
+      clearTimeout(timer);
+      return active;
     };
   }
 
@@ -271,5 +251,63 @@ export class NostrClient {
     console.log('[Nostr] Closing all connections');
     this.pool.destroy();
     return this.signer.close();
+  }
+}
+
+// A stalled signer RPC must not block later envelopes or poison the next poll.
+// Retry separately, then quarantine briefly. Outages never mark a wrap invalid.
+export class InboxBatch {
+  constructor(store) {
+    this.store = store;
+    this.seen = new Set();
+    this.failures = new Map();
+  }
+  async run(events, handle, running = () => true, now = Date.now()) {
+    const distinct = new Map();
+    for (const event of events) {
+      if (
+        this.store?.wraps.has(event.id) ||
+        this.seen.has(event.id) ||
+        (this.failures.get(event.id)?.until ?? 0) > now
+      )
+        continue;
+      distinct.set(event.id, event);
+    }
+    const queue = [...distinct.values()]
+      .sort((a, b) => Number(this.failures.has(a.id)) - Number(this.failures.has(b.id)))
+      .slice(0, 32);
+    const complete = [];
+    await Promise.all(
+      Array.from({ length: 3 }, async () => {
+        while (running() && queue.length) {
+          const event = queue.shift();
+          try {
+            // A held order relies on relay replay after restart.
+            if ((await handle(event)) === false) {
+              this.failures.set(event.id, { count: 0, until: now + 60000 });
+              continue;
+            }
+            this.failures.delete(event.id);
+            complete.push(event.id);
+          } catch (error) {
+            const count = (this.failures.get(event.id)?.count ?? 0) + 1;
+            this.failures.set(event.id, { count, until: count >= 3 ? now + 300000 : now });
+            console.warn(
+              count >= 3
+                ? '[Nostr] Envelope quarantined temporarily'
+                : error instanceof SignerTimeout
+                  ? '[Nostr] Signer timeout, envelope deferred'
+                  : '[Nostr] Envelope processing deferred'
+            );
+          }
+        }
+      })
+    );
+    while (this.failures.size > 2048) this.failures.delete(this.failures.keys().next().value);
+    if (this.store) this.store.rememberWraps(complete);
+    else {
+      for (const id of complete) this.seen.add(id);
+      while (this.seen.size > 10000) this.seen.delete(this.seen.values().next().value);
+    }
   }
 }

@@ -8,7 +8,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ProcessedStore } from '../lib/processedStore.js';
@@ -114,7 +114,7 @@ test('issued invoices (hash, amount, verify URL) survive a restart; paid flag to
   }
 });
 
-test('malformed persisted invoice records are dropped, not trusted', () => {
+test('malformed persisted invoice records block startup and leave the file intact', () => {
   const { path, dir } = tmpFile();
   try {
     const now = Math.floor(Date.now() / 1000);
@@ -129,9 +129,9 @@ test('malformed persisted invoice records are dropped, not trusted', () => {
         },
       })
     );
-    const store = new ProcessedStore(path, 60);
-    assert.ok(store.getInvoice('good'));
-    assert.equal(store.invoices.size, 1);
+    const before = readFileSync(path);
+    assert.throws(() => new ProcessedStore(path, 60), /Invalid order store/);
+    assert.deepEqual(readFileSync(path), before);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -141,7 +141,13 @@ test('addInvoice throws (and keeps nothing) when the record cannot be persisted'
   const { dir } = tmpFile();
   try {
     // The store path is a directory, so the rename fails.
-    const store = new ProcessedStore(dir, 60);
+    assert.throws(() => new ProcessedStore(dir, 60));
+    const store = new ProcessedStore(join(dir, 'initial'), 60);
+    store.filePath = dir;
+    assert.throws(() => store.addOrder('id'));
+    assert.equal(store.hasOrder('id'), false);
+    assert.throws(() => store.addReceipt('receipt'));
+    assert.equal(store.hasReceipt('receipt'), false);
     assert.throws(() => store.addInvoice('order-1', record()));
     assert.equal(store.getInvoice('order-1'), undefined);
   } finally {

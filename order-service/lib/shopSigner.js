@@ -2,12 +2,13 @@ import { readFileSync } from 'node:fs';
 import { getPublicKey, nip19 } from 'nostr-tools';
 import { BunkerSigner, parseBunkerInput } from 'nostr-tools/nip46';
 
-export class SignerTimeout extends Error {}
+export class SignerTimeout extends Error {
+  code = 'SIGNER_TIMEOUT';
+}
 
 export const ORDER_PERMISSIONS = 'nip44_encrypt,nip44_decrypt,sign_event:13';
 
-// A timed-out RPC may still complete. Stop using this session and let Docker
-// reconnect with the same client identity rather than trusting a late response.
+// A timed-out RPC may still complete. Ignore its late result.
 export async function deadline(request, ms = 30000) {
   let timer;
   try {
@@ -52,13 +53,17 @@ export async function connectShopSigner({
           JSON.stringify({ name: 'Robotechy orders' }),
         ])
       );
-      if (ack !== 'ack' && ack !== pointer.secret) throw new Error('Pairing refused');
+      if (ack !== 'ack' && ack !== pointer.secret)
+        throw Object.assign(new Error('Pairing refused'), { code: 'PAIRING_REFUSED' });
     }
-    if ((await deadline(signer.getPublicKey())) !== shop.data) throw new Error('Wrong merchant');
+    if ((await deadline(signer.getPublicKey())) !== shop.data)
+      throw Object.assign(new Error('Wrong merchant'), { code: 'WRONG_MERCHANT' });
     return signer;
-  } catch {
+  } catch (error) {
     await signer.close().catch(() => {});
-    throw new Error('Shop signer unavailable or identity mismatch');
+    throw Object.assign(new Error('Shop signer unavailable or identity mismatch'), {
+      code: error?.code || 'SIGNER_FAILURE',
+    });
   }
 }
 

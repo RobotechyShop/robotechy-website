@@ -1,0 +1,232 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { createHash } from 'node:crypto';
+import { mkdtempSync, rmSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { InboxBatch } from '../lib/nostr.js';
+import { SignerTimeout } from '../lib/shopSigner.js';
+import { ProcessedStore } from '../lib/processedStore.js';
+import {
+  handleOrder,
+  handlePaymentReceipt,
+  retryDeliveries,
+  recheckSettlements,
+} from '../index.js';
+import { orderRumor, shopCatalog, RATES, merchantPk } from './helpers/shop.js';
+const buyer = 'b'.repeat(64);
+const proof = '3a'.repeat(32);
+const invoice = {
+  buyerPubkey: buyer,
+  invoice: 'lnbc1fixture',
+  amountSats: 81250,
+  paymentHash: createHash('sha256').update(Buffer.from(proof, 'hex')).digest('hex'),
+  verifyUrl: 'https://example.invalid/verify',
+};
+function fixture(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'worker-test-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'store.json');
+  const restore = () => new ProcessedStore(file);
+  const calls = [];
+  const client = {
+    pubkey: merchantPk,
+    async sendGiftWrap(to, event) {
+      calls.push({
+        to,
+        kind: event.kind,
+        status: event.tags.find(([tag]) => tag === 'status')?.[1],
+      });
+    },
+  };
+  const offline = {
+    ...client,
+    async sendGiftWrap() {
+      throw new Error('offline');
+    },
+  };
+  return { client, offline, calls, restore, store: restore(), file };
+}
+const response = (data) => ({
+  fetch: async () => ({ ok: true, json: async () => data }),
+  attempts: 1,
+});
+test('disjoint envelopes progress despite a timeout, quarantine expires and completed IDs survive restart', async (t) => {
+  const { store, restore } = fixture(t);
+  const batch = new InboxBatch(store);
+  const items = ['bad', 'first', 'second'].map((id) => ({ id }));
+  const attempts = [];
+  const open = async ({ id }) => {
+    attempts.push(id);
+    if (id === 'bad') throw new SignerTimeout();
+  };
+  for (let i = 0; i < 5; i++) await batch.run(items, open, undefined, 100 + i);
+  assert.deepEqual(attempts, ['bad', 'first', 'second', 'bad', 'bad']);
+  await batch.run(items, open, undefined, 301000);
+  assert.equal(attempts.length, 6);
+  const restored = new InboxBatch(restore());
+  await restored.run(items, async ({ id }) => {
+    attempts.push(id);
+  });
+  assert.equal(attempts.at(-1), 'bad');
+  assert.equal(attempts.length, 7);
+  let max = 0,
+    busy = 0,
+    count = 0;
+  await restored.run(
+    Array.from({ length: 70 }, (_, i) => ({ id: String(i) })),
+    async () => {
+      count++;
+      max = Math.max(max, ++busy);
+      await Promise.resolve();
+      busy--;
+    }
+  );
+  assert.equal(count, 32);
+  assert.equal(max, 3);
+});
+test('interruption during provider creation leaves a recoverable cancellation with no contact details', async (t) => {
+  const { store, client, offline, calls, restore, file } = fixture(t);
+  const order = orderRumor({
+    buyerPubkey: buyer,
+    orderId: 'id',
+    amount: 81250,
+    address: 'PRIVATE',
+  });
+  let started;
+  const barrier = new Promise((resolve) => {
+    started = resolve;
+  });
+  // Model process death by never resolving the interrupted provider call.
+  void handleOrder(order, client, {
+    store,
+    loadCatalog: async () => shopCatalog(),
+    getRates: async () => RATES,
+    generateInvoice: async () => {
+      started();
+      return new Promise(() => {});
+    },
+  });
+  await barrier;
+  assert.equal(readFileSync(file, 'utf8').includes('PRIVATE'), false);
+  await retryDeliveries(offline, restore());
+  const recovered = restore();
+  await retryDeliveries(client, recovered);
+  await handleOrder(order, client, { store: recovered });
+  await retryDeliveries(client, restore());
+  assert.deepEqual(
+    calls.map((call) => call.status),
+    ['cancelled', undefined]
+  );
+  assert.equal(restore().actions.size, 0);
+});
+test('expired delivery retries cancellation across restarts and never sends an old invoice', async (t) => {
+  const { store, calls, restore, offline, client } = fixture(t);
+  store.addInvoice('id', { ...invoice, deliveryPending: true });
+  store.getInvoice('id').createdAt -= 1000;
+  await retryDeliveries(offline, store);
+  assert.equal(restore().getInvoice('id').deliveryExpired, true);
+  await retryDeliveries(
+    {
+      ...client,
+      sendGiftWrap: async (to, event) => {
+        if (event.kind === 14) throw Error();
+        await client.sendGiftWrap(to, event);
+      },
+    },
+    restore()
+  );
+  await retryDeliveries(client, restore());
+  await retryDeliveries(client, restore());
+  assert.deepEqual(calls, [
+    { to: buyer, kind: 16, status: 'cancelled' },
+    { to: buyer, kind: 14, status: undefined },
+  ]);
+});
+test('a generic client payment needs provider proof for this invoice, confirmation survives signer outage', async (t) => {
+  const { store, restore, calls, offline, client } = fixture(t);
+  store.addInvoice('id', invoice);
+  for (const value of [
+    { settled: true },
+    { settled: true, preimage: '00'.repeat(32) },
+    { settled: true, pr: 'other', preimage: proof },
+  ]) {
+    await recheckSettlements(client, store, response(value));
+    assert.equal(store.getInvoice('id').paidAt, undefined);
+  }
+  await recheckSettlements(offline, store, response({ settled: true, preimage: proof }));
+  assert.ok(restore().getInvoice('id').paidAt);
+  await retryDeliveries(client, restore());
+  await retryDeliveries(client, restore());
+  assert.deepEqual(
+    calls.map((call) => call.status),
+    ['confirmed', undefined]
+  );
+});
+test('a verified but initially unsettled receipt is confirmed by a later provider check without storing the proof', async (t) => {
+  const { store, restore, calls, file, client } = fixture(t);
+  store.addInvoice('id', invoice);
+  await handlePaymentReceipt(
+    {
+      kind: 17,
+      pubkey: buyer,
+      tags: [
+        ['order', 'id'],
+        ['payment', 'lightning', invoice.invoice, proof],
+      ],
+    },
+    client,
+    { store, verify: response({ settled: false }) }
+  );
+  assert.equal(store.getInvoice('id').paidAt, undefined);
+  assert.equal(readFileSync(file, 'utf8').includes(proof), false);
+  await recheckSettlements(client, restore(), response({ settled: true }));
+  assert.ok(restore().getInvoice('id').paidAt);
+  assert.deepEqual(
+    calls.map((call) => call.status),
+    [undefined, 'confirmed', undefined]
+  );
+});
+
+test('a delivered card with a missing chat copy stays payable, and legacy expired records notify once', async (t) => {
+  const { store, restore, client, calls } = fixture(t);
+  store.addInvoice('card', { ...invoice, deliveryPending: true });
+  store.markCardDelivered('card');
+  store.getInvoice('card').createdAt -= 1000;
+  store.addInvoice('old', invoice);
+  store.getInvoice('old').deliveryExpired = true;
+  store.save();
+  await retryDeliveries(client, restore());
+  await retryDeliveries(client, restore());
+  assert.equal(restore().getInvoice('card').deliveryExpired, undefined);
+  assert.equal(restore().getInvoice('card').deliveryPending, false);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].status, 'cancelled');
+});
+
+test('startup fails closed with a stage and allowlisted code, without file contents or private paths', (t) => {
+  const { file } = fixture(t);
+  const run = () =>
+    spawnSync(process.execPath, [fileURLToPath(new URL('../index.js', import.meta.url))], {
+      encoding: 'utf8',
+      timeout: 5000,
+      env: {
+        PROCESSED_STORE_PATH: file,
+        PAYMENTS_STATUS_PATH: file + '.status',
+        NOSTR_CLIENT_KEY_FILE: file + '.private-path',
+        NOSTR_BUNKER_FILE: file + '.unavailable',
+      },
+    });
+  const missing = run();
+  assert.equal(missing.status, 1);
+  assert.match(missing.stderr, /shop signer Error ENOENT/);
+  assert.ok(!missing.stderr.includes(file));
+  writeFileSync(file, 'private-broken-file');
+  const corrupt = run();
+  assert.equal(corrupt.status, 1);
+  assert.match(corrupt.stderr, /order store Error STORE_INVALID/);
+  assert.ok(!corrupt.stderr.includes('private-broken-file'));
+  assert.equal(readFileSync(file, 'utf8'), 'private-broken-file');
+});

@@ -2,5 +2,6 @@
 !package.json
 !package-lock.json
 !index.js
+!expired.mjs
 !lib/
 !lib/*.js

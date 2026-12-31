@@ -14,7 +14,7 @@
  * keeps the file bounded.
  */
 
-import { readFileSync, writeFileSync, existsSync, renameSync, rmSync, mkdirSync } from 'fs';
+import { readFileSync, writeFileSync, renameSync, rmSync, mkdirSync } from 'fs';
 import { dirname, join } from 'path';
 import { fileURLToPath } from 'url';
 
@@ -36,7 +36,7 @@ export const INVOICE_MAX_AGE_SECONDS = 30 * 24 * 60 * 60;
 
 /**
  * Keep only well-formed invoice records from the persisted JSON. The receipt
- * check trusts these fields, so anything malformed is dropped, not repaired.
+ * check trusts these fields. Reject the whole file if an entry is broken.
  */
 function validInvoiceEntries(source) {
   return new Map(
@@ -50,8 +50,17 @@ function validInvoiceEntries(source) {
         Number.isSafeInteger(r.amountSats) &&
         r.amountSats > 0 &&
         typeof r.buyerPubkey === 'string' &&
+        /^[a-f0-9]{64}$/.test(r.buyerPubkey) &&
+        [
+          'deliveryExpired',
+          'deliveryPending',
+          'cardDelivered',
+          'receiptVerified',
+          'expiryNotified',
+        ].every((key) => r[key] === undefined || typeof r[key] === 'boolean') &&
         Number.isFinite(r.createdAt) &&
-        (r.verifyUrl === undefined || typeof r.verifyUrl === 'string') &&
+        (r.verifyUrl === undefined ||
+          (typeof r.verifyUrl === 'string' && new URL(r.verifyUrl).protocol === 'https:')) &&
         (r.paidAt === undefined || Number.isFinite(r.paidAt))
     )
   );
@@ -86,34 +95,67 @@ export class ProcessedStore {
     this.orders = new Map();
     /** @type {Map<string, number>} id -> processedAt (unix seconds) */
     this.receipts = new Map();
+    this.failed = false;
+    this.actions = new Map();
+    this.wraps = new Map();
     this.load();
   }
 
   /** Load persisted IDs from disk and prune stale entries. */
   load() {
+    let text;
     try {
-      if (!existsSync(this.filePath)) {
-        return;
+      text = readFileSync(this.filePath, 'utf8');
+    } catch (error) {
+      if (error.code === 'ENOENT') return;
+      throw Object.assign(new Error('Order store unreadable'), { code: error.code });
+    }
+    try {
+      const data = JSON.parse(text);
+      const object = (value) =>
+        value !== null && typeof value === 'object' && !Array.isArray(value);
+      if (!object(data) || !['orders', 'receipts', 'invoices'].some((key) => object(data[key])))
+        throw Error();
+      for (const name of ['orders', 'receipts', 'invoices', 'actions', 'wraps']) {
+        if (data[name] !== undefined && !object(data[name])) throw Error();
       }
-      const raw = JSON.parse(readFileSync(this.filePath, 'utf-8'));
-      this.orders = new Map(Object.entries(raw.orders || {}).map(([id, ts]) => [id, Number(ts)]));
-      this.receipts = new Map(
-        Object.entries(raw.receipts || {}).map(([id, ts]) => [id, Number(ts)])
-      );
-      this.invoices = validInvoiceEntries(raw.invoices);
-      const rawInvoices = Object.keys(raw.invoices || {}).length;
-      if (rawInvoices > this.invoices.size) {
-        console.warn(
-          `[Store] Dropped ${rawInvoices - this.invoices.size} malformed invoice record(s) from ${this.filePath}`
-        );
+      for (const name of ['orders', 'receipts', 'wraps']) {
+        this[name] = new Map(Object.entries(data[name] || {}));
+        for (const ts of this[name].values())
+          if (!Number.isSafeInteger(ts) || ts < 0) throw Error();
+      }
+      this.invoices = validInvoiceEntries(data.invoices);
+      if (Object.keys(data.invoices || {}).length !== this.invoices.size) throw Error();
+      this.actions = new Map(Object.entries(data.actions || {}));
+      for (const [id, a] of this.actions) {
+        if (
+          !object(a) ||
+          !['received', 'cancelled', 'confirmed', 'expired', 'interrupted'].includes(a.state) ||
+          !/^[a-f0-9]{64}$/.test(a.buyerPubkey) ||
+          (a.statusSent !== undefined && typeof a.statusSent !== 'boolean')
+        )
+          throw Error();
+        const invoice = this.invoices.get(id);
+        if (
+          invoice &&
+          (invoice.buyerPubkey !== a.buyerPubkey ||
+            Boolean(invoice.paidAt) !== (a.state === 'confirmed'))
+        )
+          throw Error();
+        if (!invoice && ['confirmed', 'expired'].includes(a.state)) throw Error();
+        // A provider request may already have run but no invoice was made payable.
+        // Cancel the interrupted order explicitly rather than issue a second invoice.
+        if (a.state === 'received') a.state = 'interrupted';
+      }
+      // Recover cancellations for delivery failures recorded by earlier builds.
+      for (const [id, r] of this.invoices) {
+        if (r.deliveryExpired && !r.paidAt && !r.expiryNotified && !this.actions.has(id)) {
+          this.actions.set(id, { buyerPubkey: r.buyerPubkey, state: 'expired' });
+        }
       }
       this.prune();
-      console.log(
-        `[Store] Loaded ${this.orders.size} order(s), ${this.receipts.size} receipt(s) and ${this.invoices.size} invoice(s) from ${this.filePath}`
-      );
     } catch {
-      // JSON parse errors can include excerpts from the private store.
-      console.warn('[Store] Failed to load processed store');
+      throw Object.assign(new Error('Invalid order store'), { code: 'STORE_INVALID' });
     }
   }
 
@@ -122,7 +164,8 @@ export class ProcessedStore {
     if (this.invoiceMaxAgeSeconds) {
       const invoiceCutoff = Math.floor(Date.now() / 1000) - this.invoiceMaxAgeSeconds;
       for (const [id, record] of this.invoices) {
-        if (record.createdAt < invoiceCutoff) this.invoices.delete(id);
+        if (!this.actions.has(id) && !record.deliveryPending && record.createdAt < invoiceCutoff)
+          this.invoices.delete(id);
       }
     }
     if (!this.maxAgeSeconds) {
@@ -130,8 +173,9 @@ export class ProcessedStore {
     }
     const cutoff = Math.floor(Date.now() / 1000) - this.maxAgeSeconds;
     for (const [id, ts] of this.orders) {
-      if (ts < cutoff) this.orders.delete(id);
+      if (!this.actions.has(id) && ts < cutoff) this.orders.delete(id);
     }
+    for (const [id, ts] of this.wraps) if (ts < cutoff) this.wraps.delete(id);
     for (const [id, ts] of this.receipts) {
       if (ts < cutoff) this.receipts.delete(id);
     }
@@ -145,79 +189,86 @@ export class ProcessedStore {
    * re-processed, firing duplicate invoices/status updates). The store is small,
    * so a whole-file rewrite each time is fine.
    *
-   * @returns {boolean} whether the write succeeded (failures are logged)
+   * Throws on failure. No private data is logged.
    */
   save() {
     const tmpPath = `${this.filePath}.tmp`;
     try {
       const data = {
         orders: Object.fromEntries(this.orders),
+        actions: Object.fromEntries(this.actions),
+        wraps: Object.fromEntries(this.wraps),
         receipts: Object.fromEntries(this.receipts),
         invoices: Object.fromEntries(this.invoices),
       };
       // The data/ directory may not exist yet (fresh checkout, or an empty
       // just-created Docker volume) — create it before the first write.
       mkdirSync(dirname(this.filePath), { recursive: true });
-      writeFileSync(tmpPath, JSON.stringify(data), 'utf-8');
+      writeFileSync(tmpPath, JSON.stringify(data), { mode: 0o600, flush: true });
       renameSync(tmpPath, this.filePath);
       return true;
     } catch (error) {
-      console.warn(`[Store] Failed to persist processed store (${this.filePath}):`, error.message);
       // Best-effort cleanup so a failed write doesn't leave a stray temp file.
       try {
         rmSync(tmpPath, { force: true });
       } catch {
         // ignore
       }
-      return false;
+      this.failed = true;
+      throw Object.assign(new Error('Order store write failed'), {
+        code: error.code || 'STORE_WRITE',
+      });
     }
   }
 
-  hasOrder(orderId) {
-    return this.orders.has(orderId);
-  }
-
-  addOrder(orderId) {
-    this.orders.set(orderId, Math.floor(Date.now() / 1000));
-    this.prune();
-    this.save();
-  }
-
-  /**
-   * Forget an order so it can be processed again. Only for an order that was
-   * never invoiced (e.g. deferred because Lightning went down mid-order).
-   */
-  removeOrder(orderId) {
-    if (this.orders.delete(orderId)) this.save();
-  }
-
-  hasReceipt(receiptId) {
-    return this.receipts.has(receiptId);
-  }
-
-  addReceipt(receiptId) {
-    this.receipts.set(receiptId, Math.floor(Date.now() / 1000));
-    this.prune();
-    this.save();
-  }
-
-  /** The invoice issued for an order, or undefined. */
-  getInvoice(orderId) {
-    return this.invoices.get(orderId);
-  }
-
-  /**
-   * Record the invoice issued for an order. Called BEFORE the invoice is sent
-   * to the buyer, so a receipt can always be checked against it.
-   * @throws when the order already has an invoice record (an order id is never
-   *   re-invoiced, even after its dedup entry expires) or the record can't be
-   *   persisted; either way the caller must not send the invoice
-   */
-  addInvoice(orderId, { invoice, paymentHash, amountSats, buyerPubkey, verifyUrl, deliveryPending }) {
-    if (this.invoices.has(orderId)) {
-      throw new Error(`Order ${orderId.slice(0, 8)} already has an invoice`);
+  // Records are replaced immutably. A failed atomic write restores all maps
+  // so a later poll can retry without treating uncommitted work as complete.
+  commit(change) {
+    const maps = ['orders', 'receipts', 'actions', 'invoices', 'wraps'];
+    const previous = Object.fromEntries(maps.map((key) => [key, new Map(this[key])]));
+    try {
+      change();
+      this.prune();
+      this.save();
+    } catch (error) {
+      Object.assign(this, previous);
+      throw error;
     }
-    this.invoices.set(orderId, {
+  }
+  hasOrder(id) {
+    return this.orders.has(id) || this.actions.has(id);
+  }
+  addOrder(id, buyerPubkey) {
+    this.commit(() => {
+      this.orders.set(id, Math.floor(Date.now() / 1000));
+      if (buyerPubkey) this.actions.set(id, { buyerPubkey, state: 'received' });
+    });
+  }
+  removeOrder(id) {
+    this.commit(() => {
+      this.orders.delete(id);
+      this.actions.delete(id);
+    });
+  }
+  hasReceipt(id) {
+    return this.receipts.has(id);
+  }
+  addReceipt(id) {
+    this.commit(() => this.receipts.set(id, Math.floor(Date.now() / 1000)));
+  }
+  rememberWraps(ids) {
+    if (!ids.length) return;
+    this.commit(() => {
+      for (const id of ids) this.wraps.set(id, Math.floor(Date.now() / 1000));
+      while (this.wraps.size > 10000) this.wraps.delete(this.wraps.keys().next().value);
+    });
+  }
+  getInvoice(id) {
+    return this.invoices.get(id);
+  }
+  addInvoice(id, { invoice, paymentHash, amountSats, buyerPubkey, verifyUrl, deliveryPending }) {
+    if (this.invoices.has(id)) throw new Error('Order already has an invoice');
+    const record = {
       invoice,
       paymentHash,
       amountSats,
@@ -225,40 +276,63 @@ export class ProcessedStore {
       ...(deliveryPending ? { deliveryPending: true } : {}),
       ...(verifyUrl ? { verifyUrl } : {}),
       createdAt: Math.floor(Date.now() / 1000),
+    };
+    if (!validInvoiceEntries({ record }).size) throw new Error('Invalid invoice record');
+    this.commit(() => {
+      this.invoices.set(id, record);
+      this.actions.delete(id);
     });
-    this.prune();
-    if (!this.save()) {
-      this.invoices.delete(orderId);
-      throw new Error(`Could not persist the invoice record for order ${orderId.slice(0, 8)}`);
-    }
   }
-
-  markCardDelivered(orderId) {
-    const record = this.invoices.get(orderId);
-    if (!record?.deliveryPending) return;
-    record.cardDelivered = true;
-    this.save();
+  markCardDelivered(id) {
+    const record = this.invoices.get(id);
+    if (record?.deliveryPending)
+      this.commit(() => this.invoices.set(id, { ...record, cardDelivered: true }));
   }
-
-  markDeliveryExpired(orderId) {
-    const record = this.invoices.get(orderId);
-    if (!record?.deliveryPending) return;
-    record.deliveryExpired = true;
-    this.markDelivered(orderId);
+  markDelivered(id) {
+    const record = this.invoices.get(id);
+    if (record?.deliveryPending)
+      this.commit(() => this.invoices.set(id, { ...record, deliveryPending: false }));
   }
-
-  markDelivered(orderId) {
-    const record = this.invoices.get(orderId);
-    if (!record?.deliveryPending) return;
-    delete record.deliveryPending;
-    this.save();
+  markDeliveryExpired(id) {
+    const record = this.invoices.get(id);
+    if (!record?.deliveryPending || record.paidAt) return;
+    this.commit(() => {
+      this.invoices.set(id, { ...record, deliveryPending: false, deliveryExpired: true });
+      this.actions.set(id, { buyerPubkey: record.buyerPubkey, state: 'expired' });
+    });
   }
-
-  /** Mark an order's invoice as paid (confirmed), so later receipts are no-ops. */
-  markPaid(orderId) {
-    const record = this.invoices.get(orderId);
-    if (!record) return;
-    this.invoices.set(orderId, { ...record, paidAt: Math.floor(Date.now() / 1000) });
-    this.save();
+  markCancelled(id, buyerPubkey) {
+    if (this.invoices.has(id)) throw Error('Cannot reject an invoiced order');
+    this.commit(() => this.actions.set(id, { buyerPubkey, state: 'cancelled' }));
+  }
+  markReceiptVerified(id) {
+    const record = this.invoices.get(id);
+    if (record && !record.paidAt)
+      this.commit(() => this.invoices.set(id, { ...record, receiptVerified: true }));
+  }
+  markPaid(id) {
+    const record = this.invoices.get(id);
+    if (!record || record.paidAt) return;
+    this.commit(() => {
+      this.invoices.set(id, {
+        ...record,
+        deliveryPending: false,
+        paidAt: Math.floor(Date.now() / 1000),
+      });
+      this.actions.set(id, { buyerPubkey: record.buyerPubkey, state: 'confirmed' });
+    });
+  }
+  markStatusSent(id, state) {
+    const action = this.actions.get(id);
+    if (action?.state === state)
+      this.commit(() => this.actions.set(id, { ...action, statusSent: true }));
+  }
+  finishStatus(id, state) {
+    if (this.actions.get(id)?.state === state)
+      this.commit(() => {
+        if (state === 'expired')
+          this.invoices.set(id, { ...this.invoices.get(id), expiryNotified: true });
+        this.actions.delete(id);
+      });
   }
 }

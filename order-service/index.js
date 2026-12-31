@@ -23,7 +23,7 @@ process.on('unhandledRejection', (reason) => {
     console.warn('[Nostr] Ignoring relay rejection');
     return;
   }
-  console.error('[Fatal] Unhandled rejection');
+  report('unhandled rejection', reason);
   process.exit(1);
 });
 
@@ -40,7 +40,7 @@ import { writePaymentsStatus } from './lib/paymentsStatus.js';
 import { loadCatalog } from './lib/catalog.js';
 import { getSatsRates } from './lib/exchangeRate.js';
 import { needsExchangeRates, priceOrder } from './lib/pricing.js';
-import { decodeInvoice, verifyPayment } from './lib/payment.js';
+import { decodeInvoice, verifyPayment, settledInvoice } from './lib/payment.js';
 import {
   parseOrderEvent,
   parsePaymentReceipt,
@@ -63,7 +63,31 @@ const TWO_DAYS_IN_SECONDS = 2 * 24 * 60 * 60;
 // Track processed orders/receipts to avoid duplicates. Persisted to disk so a
 // restart doesn't re-process (and re-invoice) up to 2 days of historical gift
 // wraps re-fetched by the lookback `since` filter.
-const processedStore = new ProcessedStore(undefined, TWO_DAYS_IN_SECONDS);
+let processedStore;
+let stage = 'status volume';
+function report(stage, error) {
+  const name = ['TypeError', 'SyntaxError', 'RangeError', 'AbortError', 'TimeoutError'].includes(
+    error?.name
+  )
+    ? error.name
+    : 'Error';
+  const code = [
+    'ENOENT',
+    'EACCES',
+    'ENOSPC',
+    'EROFS',
+    'EISDIR',
+    'STORE_INVALID',
+    'STORE_WRITE',
+    'WRONG_MERCHANT',
+    'PAIRING_REFUSED',
+    'SIGNER_TIMEOUT',
+    'SIGNER_FAILURE',
+  ].includes(error?.code)
+    ? error.code
+    : 'UNKNOWN';
+  console.error('[Worker]', stage, name, code);
+}
 
 // Receipts currently being verified (LUD-21 polling takes a few seconds), so a
 // duplicate gift wrap can't race the first through to a second confirmation.
@@ -99,9 +123,7 @@ function deferOrder(order, pending) {
     return;
   }
   pending.set(order.orderId, order);
-  console.warn(
-    `[Order] Lightning unavailable. Holding orders for retry (${pending.size} held).`
-  );
+  console.warn(`[Order] Lightning unavailable. Holding orders for retry (${pending.size} held).`);
 }
 
 /**
@@ -113,11 +135,20 @@ export async function retryPendingOrders(nostrClient, deps = {}) {
   const pending = deps.pending ?? pendingOrders;
   if (pending.size === 0) return;
   console.log(`[Order] Lightning payments recovered - retrying ${pending.size} held order(s)`);
-  await Promise.all([...pending.values()].map((order) => {
-    pending.delete(order.orderId);
-    return processOrder(order, nostrClient, deps)
-      .catch(() => console.error('[Order] Retry of held order failed'));
-  }));
+  const queue = [...pending.values()];
+  await Promise.all(
+    Array.from({ length: 3 }, async () => {
+      while (queue.length) {
+        const order = queue.shift();
+        pending.delete(order.orderId);
+        try {
+          await processOrder(order, nostrClient, deps);
+        } catch (error) {
+          report('held order', error);
+        }
+      }
+    })
+  );
 }
 
 /**
@@ -175,27 +206,57 @@ function formatUnconfirmedNote(orderId) {
  * 'cancelled' status (the website's checkout shows its text) plus a readable
  * kind-14 copy for generic NIP-17 clients. No invoice exists for it.
  */
-async function cancelOrder(order, reason, nostrClient) {
-  console.warn('[Order] Cancelling order');
-  const note = formatCancelNote(order.orderId, reason);
-  const statusRumor = createStatusUpdateEvent(order.orderId, order.buyerPubkey, 'cancelled', note);
+const sendingStatus = new Set();
+async function sendStatus(client, store, id, action, initialNote) {
+  if (sendingStatus.has(id) || action.state === 'received') return;
+  sendingStatus.add(id);
+  const { state, buyerPubkey } = action;
+  const confirmed = state === 'confirmed';
+  const note =
+    initialNote ??
+    (confirmed
+      ? formatThankYouNote(id)
+      : state === 'expired'
+        ? `Order #${id.slice(0, 8)} was cancelled because invoice delivery timed out. Do not pay a previous invoice. If you already paid, contact the shop before reordering.`
+        : formatCancelNote(
+            id,
+            state === 'interrupted' ? 'processing was interrupted' : 'we could not complete it'
+          ));
+  const current = () => !store.actions || store.actions.get(id)?.state === state;
   try {
-    await nostrClient.sendGiftWrap(order.buyerPubkey, statusRumor);
-  } catch {
-    console.error('[Order] Failed to send cancellation');
-  }
-  try {
-    await nostrClient.sendGiftWrap(order.buyerPubkey, {
+    if (!current()) return;
+    if (!action.statusSent) {
+      await client.sendGiftWrap(
+        buyerPubkey,
+        createStatusUpdateEvent(id, buyerPubkey, confirmed ? 'confirmed' : 'cancelled', note)
+      );
+      store.markStatusSent?.(id, state);
+    }
+    if (!current()) return;
+    await client.sendGiftWrap(buyerPubkey, {
       kind: 14,
       content: note,
       tags: [
-        ['p', order.buyerPubkey],
-        ['order', order.orderId],
+        ['p', buyerPubkey],
+        ['order', id],
       ],
     });
-  } catch {
-    console.warn('[Order] Failed to send cancellation note (non-fatal)');
+    store.finishStatus?.(id, state);
+  } catch (error) {
+    report('status delivery pending', error);
+  } finally {
+    sendingStatus.delete(id);
   }
+}
+async function cancelOrder(order, reason, nostrClient, store) {
+  store.markCancelled?.(order.orderId, order.buyerPubkey);
+  await sendStatus(
+    nostrClient,
+    store,
+    order.orderId,
+    { buyerPubkey: order.buyerPubkey, state: 'cancelled' },
+    formatCancelNote(order.orderId, reason)
+  );
 }
 
 /** Default catalog loader: the order's listings + all shipping options, verified. */
@@ -309,12 +370,12 @@ async function processOrder(
   // retried when Lightning recovers instead of being cancelled or lost.
   if (!isLightningHealthy()) {
     deferOrder(order, pending);
-    return;
+    return false;
   }
   pending.delete(order.orderId);
   // Synchronous with the dedup check above (no await in between), so a
   // concurrent copy of this order can't also get past it.
-  store.addOrder(order.orderId);
+  store.addOrder(order.orderId, order.buyerPubkey);
 
   // Log only operational stages. Even short identifiers and error text may contain buyer input.
   console.log('[Order] New order received');
@@ -328,11 +389,11 @@ async function processOrder(
     attempts: pricingAttempts,
   });
   if (!priced) {
-    await cancelOrder(order, "we couldn't check the current prices just now", nostrClient);
+    await cancelOrder(order, "we couldn't check the current prices just now", nostrClient, store);
     return;
   }
   if (!priced.ok) {
-    await cancelOrder(order, priced.reason, nostrClient);
+    await cancelOrder(order, priced.reason, nostrClient, store);
     return;
   }
   const amount = priced.totalSats;
@@ -375,13 +436,17 @@ async function processOrder(
     if (!store.getInvoice?.(order.orderId) && !(await recheckLightning())) {
       store.removeOrder(order.orderId);
       deferOrder(order, pending);
-      return;
+      return false;
     }
-    await cancelOrder(order, "we couldn't create a Lightning invoice just now", nostrClient);
+    await cancelOrder(order, "we couldn't create a Lightning invoice just now", nostrClient, store);
     return;
   }
 
-  await deliverInvoice(nostrClient, store, order.orderId, { buyerPubkey: order.buyerPubkey, amountSats: amount, invoice });
+  await deliverInvoice(nostrClient, store, order.orderId, {
+    buyerPubkey: order.buyerPubkey,
+    amountSats: amount,
+    invoice,
+  });
 }
 
 // Persist the pending flag with the invoice before contacting the signer.
@@ -426,7 +491,8 @@ async function deliverInvoice(nostrClient, store, orderId, record) {
       ],
     };
 
-    console.log(`[Order] Sending gift-wrapped kind-14 invoice note to buyer...`);
+    if (store.getInvoice(orderId)?.paidAt) return;
+    console.log('[Order] Sending gift-wrapped kind-14 invoice note to buyer...');
     await nostrClient.sendGiftWrap(order.buyerPubkey, invoiceChatRumor);
 
     store.markDelivered?.(orderId);
@@ -450,8 +516,8 @@ async function deliverInvoice(nostrClient, store, orderId, record) {
  *   - sha256(preimage) must equal our invoice's payment hash
  *   - when the provider gave a LUD-21 verify URL, it must report settled
  * Bogus receipts are logged and get no reply. A receipt the provider hasn't
- * confirmed gets a neutral "couldn't confirm yet" note and is NOT persisted,
- * so a restart re-checks it.
+ * confirmed gets a neutral note. Only the result of checking the preimage
+ * is persisted, so heartbeat verification survives a restart.
  *
  * @param {Omit<import('nostr-tools').Event, 'id'|'sig'>} event - inner receipt rumor
  * @param {NostrClient} nostrClient
@@ -497,6 +563,9 @@ export async function handlePaymentReceipt(
     }
 
     if (result.status === 'unsettled') {
+      // verifyPayment has checked the preimage. Keep only this fact, never the proof.
+      if (store.getInvoice(receipt.orderId)?.paidAt) return;
+      store.markReceiptVerified?.(receipt.orderId);
       console.warn('[Payment] Receipt not confirmed');
       try {
         await nostrClient.sendGiftWrap(receipt.buyerPubkey, {
@@ -513,54 +582,54 @@ export async function handlePaymentReceipt(
       return;
     }
 
-    console.log('[Payment] Payment verified');
+    if (store.getInvoice(receipt.orderId)?.paidAt) return;
     store.markPaid(receipt.orderId);
     store.addReceipt(receiptKey);
-
-    const thankYouText = formatThankYouNote(receipt.orderId);
-
-    // Gift-wrapped Kind 16 Type 3 status update (structured, authoritative).
-    const statusRumor = createStatusUpdateEvent(
-      receipt.orderId,
-      receipt.buyerPubkey,
-      'confirmed',
-      thankYouText
-    );
-    try {
-      await nostrClient.sendGiftWrap(receipt.buyerPubkey, statusRumor);
-      console.log('[Payment] Gift-wrapped status update sent');
-    } catch {
-      console.warn('[Payment] Failed to send status gift wrap (non-fatal)');
-    }
-
-    // Also a gift-wrapped readable kind 14 line so the confirmation renders in
-    // generic NIP-17 clients (Damus/Primal). Encrypted; non-blocking copy.
-    try {
-      await nostrClient.sendGiftWrap(receipt.buyerPubkey, {
-        kind: 14,
-        content: thankYouText,
-        tags: [['p', receipt.buyerPubkey]],
-      });
-      console.log('[Payment] Gift-wrapped thank-you sent');
-    } catch {
-      console.warn('[Payment] Failed to send thank-you gift wrap (non-fatal)');
-    }
+    await sendStatus(nostrClient, store, receipt.orderId, {
+      buyerPubkey: receipt.buyerPubkey,
+      state: 'confirmed',
+    });
   } finally {
     inFlightReceipts.delete(receiptKey);
   }
 }
 
-// Do not ask the buyer to pay an old invoice. Alert the operator instead.
+// Rotate a bounded batch across heartbeats, including old invoices that may
+// settle late. The first check after a restart also covers generic wallet users.
+const nextCheck = new WeakMap();
+export async function recheckSettlements(client, store = processedStore, deps) {
+  const unpaid = [...store.invoices].filter(([, r]) => r.verifyUrl && !r.paidAt);
+  if (!unpaid.length) return;
+  const offset = (nextCheck.get(store) || 0) % unpaid.length;
+  const queue = unpaid.slice(offset).concat(unpaid.slice(0, offset)).slice(0, 24);
+  nextCheck.set(store, offset + queue.length);
+  await Promise.all(
+    Array.from({ length: 3 }, async () => {
+      while (queue.length) {
+        const [id, record] = queue.shift();
+        if (!(await settledInvoice(record, deps)) || store.getInvoice(id)?.paidAt) continue;
+        store.markPaid(id);
+        await sendStatus(client, store, id, {
+          buyerPubkey: record.buyerPubkey,
+          state: 'confirmed',
+        });
+      }
+    })
+  );
+}
+
 export async function retryDeliveries(client, store = processedStore) {
   for (const [id, record] of store.invoices) {
-    if (!record.deliveryPending || record.paidAt) continue;
+    if (!record.deliveryPending || record.paidAt || delivering.has(id)) continue;
     if (Date.now() / 1000 - record.createdAt >= 900) {
-      console.error('[Order] Invoice delivery window elapsed. Review unpaid orders.');
-      store.markDeliveryExpired?.(id);
+      // A missing chat copy is not grounds to cancel a delivered order card.
+      if (record.cardDelivered) store.markDelivered(id);
+      else store.markDeliveryExpired(id);
       continue;
     }
     await deliverInvoice(client, store, id, record);
   }
+  for (const [id, action] of store.actions ?? []) await sendStatus(client, store, id, action);
 }
 
 async function main() {
@@ -568,30 +637,66 @@ async function main() {
   console.log('Robotechy Order Processing Service');
   console.log('='.repeat(50));
 
-  writePaymentsStatus({ healthy: false });
+  if (!writePaymentsStatus({ healthy: false })) throw Error('Status volume unavailable');
+  stage = 'order store';
+  processedStore = new ProcessedStore(undefined, TWO_DAYS_IN_SECONDS);
+  processedStore.save(); // Prove the deployed UID can commit before accepting an order.
+  stage = 'shop signer';
   const signer = await loadShopSigner();
+  stage = 'relay setup';
   const nostrClient = new NostrClient(signer, config.fallbackRelays);
   await nostrClient.init();
+  stage = 'lightning monitor';
+  const jobs = new Set();
+  let stopping = false,
+    misses = 0,
+    recovering = false,
+    heartbeatTimer;
+  const track = (job) => {
+    jobs.add(job);
+    job.catch((error) => report('background recovery', error)).finally(() => jobs.delete(job));
+  };
   lightningMonitor = startHealthMonitor(config.lightningAddress, {
     onChange: (status) => {
-      if (status.healthy) retryPendingOrders(nostrClient);
+      if (stopping) return;
+      if (status.healthy) track(retryPendingOrders(nostrClient));
       else writePaymentsStatus(status);
     },
   });
   await lightningMonitor.ready;
   const heartbeat = async () => {
+    if (processedStore.failed) {
+      report('order store', { code: 'STORE_WRITE' });
+      return shutdown(1);
+    }
     try {
       await deadline(signer.ping(), 15000);
-    } catch {
+      misses = 0;
+    } catch (error) {
+      report('signer heartbeat', error);
       writePaymentsStatus({ healthy: false });
-      console.error('[Signer] Unavailable. Reconnecting with the approved client key.');
-      process.exit(1);
+      if (++misses >= 3) return shutdown(1);
     }
-    writePaymentsStatus({ healthy: lightningMonitor.isHealthy() });
-    void retryDeliveries(nostrClient);
-    setTimeout(heartbeat, 60000).unref();
+    if (stopping) return;
+    if (!misses) {
+      writePaymentsStatus({ healthy: lightningMonitor.isHealthy() });
+      if (!recovering) {
+        recovering = true;
+        track(
+          (async () => {
+            try {
+              await recheckSettlements(nostrClient);
+              if (!stopping) await retryDeliveries(nostrClient);
+            } finally {
+              recovering = false;
+            }
+          })()
+        );
+      }
+    }
+    heartbeatTimer = setTimeout(heartbeat, misses ? 15000 : 60000);
+    heartbeatTimer.unref();
   };
-  void heartbeat();
 
   console.log('\n[Startup] ✓ Service ready - listening for orders\n');
   console.log('-'.repeat(50));
@@ -610,6 +715,7 @@ async function main() {
   const unsubGiftWraps = nostrClient.subscribe(
     giftWrapFilter,
     async (giftWrap) => {
+      if (processedStore.failed) throw Error('Order storage unavailable');
       const rumor = await nostrClient.unwrapGiftWrap(giftWrap);
       if (!rumor) {
         return; // Not decryptable / not authenticated / not for us
@@ -622,40 +728,34 @@ async function main() {
       const typeTag = rumor.tags.find((t) => t[0] === 'type');
 
       if (rumor.kind === ORDER_PROCESS_KIND && typeTag?.[1] === ORDER_MESSAGE_TYPE.ORDER_CREATION) {
-        void Promise.resolve()
-          .then(() => handleOrder(rumor, nostrClient))
-          .catch(() => console.error('[Nostr] Order handler failed'));
+        return handleOrder(rumor, nostrClient);
       } else if (rumor.kind === PAYMENT_RECEIPT_KIND) {
-        void Promise.resolve()
-          .then(() => handlePaymentReceipt(rumor, nostrClient))
-          .catch(() => console.error('[Nostr] Receipt handler failed'));
+        return handlePaymentReceipt(rumor, nostrClient);
       } else {
         console.log('[Nostr] Ignoring non-commerce gift wrap');
       }
     },
     5000,
-    TWO_DAYS_IN_SECONDS
+    TWO_DAYS_IN_SECONDS,
+    processedStore
   );
 
-  // Handle graceful shutdown
-  process.on('SIGINT', () => {
-    console.log('\n\n[Shutdown] Received SIGINT, closing connections...');
+  async function shutdown(code) {
+    if (stopping) return;
+    stopping = true;
+    clearTimeout(heartbeatTimer);
     writePaymentsStatus({ healthy: false });
-    unsubGiftWraps();
     lightningMonitor?.stop();
-    nostrClient.close();
-    console.log('[Shutdown] Goodbye!');
-    process.exit(0);
-  });
-
-  process.on('SIGTERM', () => {
-    console.log('\n\n[Shutdown] Received SIGTERM, closing connections...');
-    writePaymentsStatus({ healthy: false });
-    unsubGiftWraps();
-    lightningMonitor?.stop();
-    nostrClient.close();
-    process.exit(0);
-  });
+    const polling = unsubGiftWraps();
+    // Stop admitting work, let ongoing writes and deliveries drain. Unfinished
+    // transitions are recovered from the durable journal on the next start.
+    await Promise.race([Promise.allSettled([polling, ...jobs]), defaultSleep(20000)]);
+    await deadline(Promise.resolve(nostrClient.close()), 3000).catch(() => {});
+    process.exit(code);
+  }
+  process.on('SIGINT', () => void shutdown(0));
+  process.on('SIGTERM', () => void shutdown(0));
+  void heartbeat();
 
   // Keep alive
   console.log('[Service] Waiting for orders... (Ctrl+C to stop)\n');
@@ -671,8 +771,8 @@ const isEntryPoint =
   process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href;
 
 if (isEntryPoint) {
-  main().catch(() => {
-    console.error('[Fatal] Order service failed to start');
+  main().catch((error) => {
+    report(stage, error);
     process.exit(1);
   });
 }
