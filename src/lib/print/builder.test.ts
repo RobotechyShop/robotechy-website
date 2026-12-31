@@ -132,6 +132,67 @@ describe('encrypted cross-device projects', () => {
     }),
   } as unknown as NPool;
   const load = (user: typeof alice) => readProjects(relayPool, user, new AbortController().signal);
+  it('validates the entire project before uploading a model', async () => {
+    for (const invalid of [
+      { name: ' ' },
+      { name: 'x'.repeat(81) },
+      { id: 'not-an-id' },
+      { notes: 'x'.repeat(1601) },
+      { infill: 3 },
+      { filament: { ...draft.filament, name: 'Unknown' } },
+    ]) {
+      await expect(
+        shareProject(relayPool, alice, { ...draft, ...invalid }, upload)
+      ).rejects.toThrow();
+    }
+    expect(upload).not.toHaveBeenCalled();
+    expect(publish).not.toHaveBeenCalled();
+  });
+  it('reaches older projects after a crowded second and reports partial history', async () => {
+    await shareProject(relayPool, alice, draft, upload);
+    const boundary = Math.floor(Date.now() / 1000) + 1;
+    const crowded = {
+      relay: () => ({
+        async *req([{ until }]: [{ until?: number }]) {
+          if (until === boundary - 1) yield ['EVENT', 'sub', envelopes[0]];
+          else
+            for (let i = 0; i < 100; i++)
+              yield [
+                'EVENT',
+                'sub',
+                { kind: 1059, id: String(i), content: 'junk', created_at: boundary },
+              ];
+          yield ['EOSE', 'sub'];
+        },
+      }),
+    } as unknown as NPool;
+    const result = await readProjects(crowded, isaac, new AbortController().signal);
+    expect(result.partial).toBe(true);
+    expect(result.folders.get(alice.pubkey)?.[0].name).toBe(draft.name);
+  });
+  it('discards a signed non-ciphertext wrap without prompting the project signer', async () => {
+    const user = { ...isaac, signer: new NSecSigner(isaac.key) };
+    const decrypt = vi.spyOn(user.signer.nip44!, 'decrypt');
+    envelopes.push(
+      await alice.signer.signEvent({
+        kind: 1059,
+        created_at: 1,
+        content: 'junk',
+        tags: [
+          ['p', isaac.pubkey],
+          ['k', '30078'],
+        ],
+      })
+    );
+    expect((await load(user)).partial).toBe(false);
+    expect(decrypt).not.toHaveBeenCalled();
+  });
+  it('keeps a signer failure visible even on otherwise complete relays', async () => {
+    await shareProject(relayPool, alice, draft, upload);
+    const user = { ...isaac, signer: new NSecSigner(isaac.key) };
+    vi.spyOn(user.signer.nip44!, 'decrypt').mockRejectedValue(Error('signer unavailable'));
+    expect((await load(user)).partial).toBe(true);
+  });
   it('opens from a second signer and from the shop without a chat message or exposed metadata', async () => {
     await shareProject(relayPool, alice, draft, upload);
     expect(envelopes).toHaveLength(2);
