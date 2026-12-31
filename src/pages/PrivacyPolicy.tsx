@@ -59,8 +59,9 @@ const PrivacyPolicy = () => {
             </p>
             <p>
               The service uses a two-day window to prevent duplicate processing and a 30-day window
-              for invoices so it can check later payments. It removes expired records the next time
-              it loads or adds records. These windows do not apply to messages, logs or backups.
+              for invoices so it can check later payments. It clears expired entries from the
+              payment file when it successfully saves a new order, receipt or invoice. These windows
+              do not apply to messages, logs or backups.
             </p>
           </section>
 
