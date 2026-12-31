@@ -84,7 +84,7 @@ export function parseOrderEvent(event) {
   // outright so nothing downstream sees NaN, negatives or absurd magnitudes.
   const amount = parseSatAmount(amountTag[1]);
   if (amount === null) {
-    console.warn(`[OrderParser] Rejecting order with invalid amount ${JSON.stringify(amountTag[1])}`);
+    console.warn('[OrderParser] Rejecting order with invalid amount');
     return null;
   }
 

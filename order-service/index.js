@@ -20,10 +20,10 @@
 // never crash order processing — see lib/relayErrors.js for the classification.
 process.on('unhandledRejection', (reason) => {
   if (isIgnorableRelayError(reason)) {
-    console.warn('[Nostr] Ignoring relay rejection:', reason?.message || reason);
+    console.warn('[Nostr] Ignoring relay rejection');
     return;
   }
-  console.error('[Fatal] Unhandled rejection:', reason);
+  console.error('[Fatal] Unhandled rejection');
   process.exit(1);
 });
 
@@ -93,13 +93,13 @@ const MAX_PENDING_ORDERS = 500;
 function deferOrder(order, event, pending) {
   if (!pending.has(order.orderId) && pending.size >= MAX_PENDING_ORDERS) {
     console.warn(
-      `[Order] Lightning unavailable and ${MAX_PENDING_ORDERS} orders already held - not holding ${order.orderId.slice(0, 8)} (it will be picked up after a restart)`
+      `[Order] Holding limit reached (${MAX_PENDING_ORDERS}). Skipping order until restart.`
     );
     return;
   }
   pending.set(order.orderId, event);
   console.warn(
-    `[Order] Lightning payments unavailable - holding order ${order.orderId.slice(0, 8)} until they recover (${pending.size} held)`
+    `[Order] Lightning unavailable. Holding orders for retry (${pending.size} held).`
   );
 }
 
@@ -118,9 +118,7 @@ export function retryPendingOrders(
     pending.delete(orderId);
     Promise.resolve()
       .then(() => handle(event, nostrClient))
-      .catch((error) =>
-        console.error(`[Order] Retry of held order ${orderId.slice(0, 8)} failed:`, error)
-      );
+      .catch(() => console.error('[Order] Retry of held order failed'));
   }
 }
 
@@ -180,16 +178,13 @@ function formatUnconfirmedNote(orderId) {
  * kind-14 copy for generic NIP-17 clients. No invoice exists for it.
  */
 async function cancelOrder(order, reason, nostrClient) {
-  console.warn(`[Order] ✗ Cancelling order ${order.orderId.slice(0, 8)}: ${reason}`);
+  console.warn('[Order] Cancelling order');
   const note = formatCancelNote(order.orderId, reason);
   const statusRumor = createStatusUpdateEvent(order.orderId, order.buyerPubkey, 'cancelled', note);
   try {
     await nostrClient.sendGiftWrap(order.buyerPubkey, statusRumor);
-  } catch (error) {
-    console.error(
-      `[Order] Failed to send cancellation for ${order.orderId.slice(0, 8)}:`,
-      error.message
-    );
+  } catch {
+    console.error('[Order] Failed to send cancellation');
   }
   try {
     await nostrClient.sendGiftWrap(order.buyerPubkey, {
@@ -200,8 +195,8 @@ async function cancelOrder(order, reason, nostrClient) {
         ['order', order.orderId],
       ],
     });
-  } catch (error) {
-    console.warn(`[Order] Failed to send kind-14 cancellation note (non-fatal):`, error.message);
+  } catch {
+    console.warn('[Order] Failed to send cancellation note (non-fatal)');
   }
 }
 
@@ -226,11 +221,8 @@ async function priceWithRetry(
       const catalog = await loadOrderCatalog(order, nostrClient, merchantPubkey);
       const rates = needsExchangeRates(order, catalog) ? await getRates() : undefined;
       return priceOrder(order, catalog, { merchantPubkey, rates });
-    } catch (error) {
-      console.warn(
-        `[Order] Pricing attempt ${attempt}/${attempts} for ${order.orderId.slice(0, 8)} failed:`,
-        error.message
-      );
+    } catch {
+      console.warn(`[Order] Pricing attempt ${attempt}/${attempts} failed`);
       if (attempt < attempts) await sleep(PRICING_RETRY_MS * attempt);
     }
   }
@@ -308,7 +300,7 @@ export async function handleOrder(
   // An issued-invoice record outlives the 2-day dedup entry, so a replayed
   // order id is still recognised and never overwrites the original invoice.
   if (store.hasOrder(order.orderId) || store.getInvoice?.(order.orderId)) {
-    console.log(`[Order] Skipping duplicate order ${order.orderId.slice(0, 8)}`);
+    console.log('[Order] Skipping duplicate order');
     return;
   }
 
@@ -323,14 +315,8 @@ export async function handleOrder(
   // concurrent copy of this order can't also get past it.
   store.addOrder(order.orderId);
 
-  console.log(`[Order] New order received!`);
-  console.log(`  Order ID: ${order.orderId.slice(0, 8)}`);
-  console.log(`  Buyer: ${order.buyerPubkey.slice(0, 8)}...`);
-  console.log(`  Amount (buyer-stated): ${order.amount} sats`);
-  console.log(`  Items: ${order.items.length}`);
-  if (order.address) console.log(`  Address: ${order.address}`);
-  if (order.email) console.log(`  Email: ${order.email}`);
-  if (order.message) console.log(`  Message: ${order.message}`);
+  // Log only operational stages. Even short identifiers and error text may contain buyer input.
+  console.log('[Order] New order received');
 
   // Price the order from the verified catalog; never trust the buyer's amount.
   const priced = await priceWithRetry(order, nostrClient, {
@@ -349,14 +335,10 @@ export async function handleOrder(
     return;
   }
   const amount = priced.totalSats;
-  console.log(
-    `[Order] Priced at ${amount} sats (items ${priced.itemsSats} + shipping ${priced.shippingSats}); buyer stated ${order.amount}`
-  );
-
   let invoice;
   try {
     // Generate the Lightning invoice for the SERVER-computed amount.
-    console.log(`[Order] Generating invoice for ${amount} sats...`);
+    console.log('[Order] Generating invoice');
     const generated = await genInvoice(config.lightningAddress, amount, order.orderId);
     invoice = generated.invoice;
 
@@ -378,8 +360,8 @@ export async function handleOrder(
       buyerPubkey: order.buyerPubkey,
       verifyUrl: generated.verify,
     });
-  } catch (error) {
-    console.error(`[Order] ✗ Could not invoice order ${order.orderId.slice(0, 8)}:`, error.message);
+  } catch {
+    console.error('[Order] Could not generate invoice');
     // Lightning may have gone down since the last health probe. If a fresh
     // probe agrees, hold the order for retry instead of cancelling it. No
     // invoice record was stored (addInvoice is the last step above), so the
@@ -428,9 +410,9 @@ export async function handleOrder(
     console.log(`[Order] Sending gift-wrapped kind-14 invoice note to buyer...`);
     await nostrClient.sendGiftWrap(order.buyerPubkey, invoiceChatRumor);
 
-    console.log(`[Order] ✓ Order ${order.orderId.slice(0, 8)} processed - payment request sent`);
-  } catch (error) {
-    console.error(`[Order] ✗ Failed to process order ${order.orderId.slice(0, 8)}:`, error.message);
+    console.log('[Order] Payment request sent');
+  } catch {
+    console.error('[Order] Failed to send payment request');
   }
 }
 
@@ -468,16 +450,13 @@ export async function handlePaymentReceipt(
   // for every receipt. `${orderId}:${preimage}` is the payment identity.
   const receiptKey = receiptDedupKey(receipt);
   if (store.hasReceipt(receiptKey) || inFlightReceipts.has(receiptKey)) {
-    console.log(`[Payment] Skipping duplicate receipt for order ${receipt.orderId.slice(0, 8)}`);
+    console.log('[Payment] Skipping duplicate receipt');
     return;
   }
   inFlightReceipts.add(receiptKey);
-  const orderShort = receipt.orderId.slice(0, 8);
 
   try {
-    console.log(
-      `[Payment] Receipt received for order ${orderShort} from ${receipt.buyerPubkey.slice(0, 8)}...`
-    );
+    console.log('[Payment] Receipt received');
 
     const record = store.getInvoice(receipt.orderId);
     let rejection = null;
@@ -490,13 +469,13 @@ export async function handlePaymentReceipt(
       : await verifyPayment(record, receipt, verifyDeps);
 
     if (result.status === 'invalid') {
-      console.warn(`[Payment] ✗ Ignoring receipt for order ${orderShort}: ${result.reason}`);
+      console.warn('[Payment] Ignoring invalid receipt');
       store.addReceipt(receiptKey);
       return;
     }
 
     if (result.status === 'unsettled') {
-      console.warn(`[Payment] Receipt for order ${orderShort} not confirmed: ${result.reason}`);
+      console.warn('[Payment] Receipt not confirmed');
       try {
         await nostrClient.sendGiftWrap(receipt.buyerPubkey, {
           kind: 14,
@@ -506,18 +485,13 @@ export async function handlePaymentReceipt(
             ['order', receipt.orderId],
           ],
         });
-      } catch (error) {
-        console.warn(
-          `[Payment] Failed to send unconfirmed-payment note (non-fatal):`,
-          error.message
-        );
+      } catch {
+        console.warn('[Payment] Failed to send unconfirmed-payment note (non-fatal)');
       }
       return;
     }
 
-    console.log(
-      `[Payment] ✓ Payment verified (${result.method}) for order ${orderShort}: ${record.amountSats} sats`
-    );
+    console.log('[Payment] Payment verified');
     store.markPaid(receipt.orderId);
     store.addReceipt(receiptKey);
 
@@ -532,9 +506,9 @@ export async function handlePaymentReceipt(
     );
     try {
       await nostrClient.sendGiftWrap(receipt.buyerPubkey, statusRumor);
-      console.log(`[Payment] ✓ Gift-wrapped status update sent for order ${orderShort}`);
-    } catch (error) {
-      console.warn(`[Payment] Failed to send status gift wrap (non-fatal):`, error.message);
+      console.log('[Payment] Gift-wrapped status update sent');
+    } catch {
+      console.warn('[Payment] Failed to send status gift wrap (non-fatal)');
     }
 
     // Also a gift-wrapped readable kind 14 line so the confirmation renders in
@@ -545,12 +519,9 @@ export async function handlePaymentReceipt(
         content: thankYouText,
         tags: [['p', receipt.buyerPubkey]],
       });
-      console.log(`[Payment] ✓ Gift-wrapped readable thank-you sent for order ${orderShort}`);
-    } catch (error) {
-      console.warn(
-        `[Payment] Failed to send readable thank-you gift wrap (non-fatal):`,
-        error.message
-      );
+      console.log('[Payment] Gift-wrapped thank-you sent');
+    } catch {
+      console.warn('[Payment] Failed to send thank-you gift wrap (non-fatal)');
     }
   } finally {
     inFlightReceipts.delete(receiptKey);
@@ -626,7 +597,7 @@ async function main() {
       // the process (it would be re-fetched on restart and crash-loop).
       rumor.tags = Array.isArray(rumor.tags) ? rumor.tags.filter(Array.isArray) : [];
       const typeTag = rumor.tags.find((t) => t[0] === 'type');
-      const logFailure = (err) => console.error('[Nostr] Handler failed for a gift wrap:', err);
+      const logFailure = () => console.error('[Nostr] Handler failed for a gift wrap');
 
       if (rumor.kind === ORDER_PROCESS_KIND && typeTag?.[1] === ORDER_MESSAGE_TYPE.ORDER_CREATION) {
         Promise.resolve()
@@ -637,9 +608,7 @@ async function main() {
           .then(() => handlePaymentReceipt(rumor, nostrClient))
           .catch(logFailure);
       } else {
-        console.log(
-          `[Nostr] Ignoring gift wrap with inner kind ${rumor.kind}${typeTag ? ` type ${typeTag[1]}` : ''}`
-        );
+        console.log('[Nostr] Ignoring non-commerce gift wrap');
       }
     },
     5000,
@@ -678,8 +647,8 @@ const isEntryPoint =
   process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href;
 
 if (isEntryPoint) {
-  main().catch((error) => {
-    console.error('[Fatal]', error);
+  main().catch(() => {
+    console.error('[Fatal] Order service failed to start');
     process.exit(1);
   });
 }

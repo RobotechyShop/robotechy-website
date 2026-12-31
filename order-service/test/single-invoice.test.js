@@ -135,6 +135,32 @@ beforeEach(() => {
   store = memoryStore();
 });
 
+test('checkout and error logs exclude private order data', async (t) => {
+  const output = [];
+  for (const level of ['log', 'warn', 'error']) {
+    t.mock.method(console, level, (...args) => output.push(args.join(' ')));
+  }
+  const order = buildOrderRumor();
+  order.tags.push(['phone', 'private-phone']);
+  await handleOrder(order, nostrClient, deps());
+  assert.equal(generateInvoiceSpy.calls.length, 1);
+  await handleOrder(order, nostrClient, deps());
+  await handleOrder(orderRumor({ amount: 'invalid-private-amount' }), nostrClient, deps());
+  await handleOrder(buildOrderRumor(), nostrClient, {
+    ...deps(),
+    generateInvoice: async () => { throw new Error('private-provider-response'); },
+    recheckLightning: async () => true,
+  });
+  const logs = output.join('\n');
+  for (const value of [
+    tagValue(order, 'address'), tagValue(order, 'email'), tagValue(order, 'phone'),
+    order.content, order.pubkey.slice(0, 8), tagValue(order, 'order').slice(0, 8),
+    String(ORDER_SATS), 'invalid-private-amount', 'private-provider-response', FAKE_BOLT11,
+  ]) {
+    assert.ok(!logs.includes(value), 'customer data appeared in service logs');
+  }
+});
+
 test('generateInvoice is called exactly once for a single order', async () => {
   const order = buildOrderRumor();
   await handleOrder(order, nostrClient, deps());
