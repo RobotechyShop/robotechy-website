@@ -89,7 +89,8 @@ export async function fetchEncrypted(event: NostrEvent, type: string, maxBytes: 
     referrerPolicy: 'no-referrer',
     signal: AbortSignal.timeout(60000),
   });
-  if (!response.ok || !response.body) throw new Error('Model unavailable');
+  if (!response.ok || !response.body)
+    throw new Error(type === 'image/jpeg' ? 'Image unavailable' : 'Model unavailable');
   const reader = response.body.getReader();
   const data = new Uint8Array(size);
   let offset = 0;

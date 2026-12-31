@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { NPool, NostrEvent } from '@nostrify/nostrify';
 import { inboxHistory, cacheableMessage } from './dmInbox';
 import { shopConversation, printOwner } from './print/owner';
+import { createOrderTags } from './gammaOrderUtils';
 import { orderHistory } from '@/hooks/useOrderHistory';
 import { checkImage } from './chatImage';
 import { uploadEncrypted, fetchEncrypted } from './encryptedAttachment';
@@ -127,6 +128,8 @@ describe('shop-only inbox', () => {
       ).rejects.toThrow();
       expect(fetch).not.toHaveBeenCalled();
       expect(new Uint8Array(await fetchEncrypted(event, 'image/jpeg', 500))).toEqual(data);
+      fetch.mockResolvedValueOnce(new Response(null, { status: 404 }));
+      await expect(fetchEncrypted(event, 'image/jpeg', 500)).rejects.toThrow('Image unavailable');
       event.tags.find((t) => t[0] === 'decryption-key')![1] = '00'.repeat(32);
       await expect(fetchEncrypted(event, 'image/jpeg', 500)).rejects.toThrow();
     } finally {
@@ -181,4 +184,77 @@ it('retains id-less historical seals while excluding optimistic placeholders', (
   expect([seal, { kind: 13, id: 'optimistic-1' }, { kind: 14 }].filter(cacheableMessage)).toEqual([
     seal,
   ]);
+});
+
+it('reads older messages past a crowded second without advancing the sync watermark', async () => {
+  const cursors: (number | undefined)[] = [];
+  const pool = {
+    relay: () => ({
+      async *req([{ until, since }]: [{ until?: number; since: number }]) {
+        if (!since) {
+          cursors.push(until);
+          const ids = until === 9 ? ['older'] : ['a', 'b'];
+          for (const id of ids) yield ['EVENT', 'sub', { id, created_at: id === 'older' ? 9 : 10 }];
+        }
+        yield ['EOSE', 'sub'];
+      },
+    }),
+  } as unknown as NPool;
+  const load = (total: number, previous = {}) =>
+    inboxHistory(
+      pool,
+      ['busy'],
+      shop,
+      0,
+      { batch: 2, total, timeout: 500 },
+      () => true,
+      () => {},
+      previous
+    );
+  const onePass = await load(10);
+  expect(onePass.events.map((e) => e.id)).toEqual(['a', 'b', 'older']);
+  expect(onePass.complete).toBe(false);
+  expect(onePass.checkpoints.busy).toEqual({ synced: 0 });
+  expect(cursors).toEqual([undefined, 10, 9]);
+  const capped = await load(4);
+  expect(capped.checkpoints.busy.backfill?.until).toBe(9);
+  const resumed = await load(4, capped.checkpoints);
+  expect(resumed.events.map((e) => e.id)).toEqual(['older']);
+  expect(resumed.complete).toBe(false);
+  expect(resumed.checkpoints.busy).toEqual({ synced: 0 });
+});
+
+it('shows signed-in orders with or without a backup email, omitting a blank email tag', () => {
+  for (const email of ['   ', ' buyer@example.org ']) {
+    const tags = createOrderTags(
+      'order-1',
+      [],
+      {
+        name: '',
+        email,
+        address: '',
+        city: '',
+        state: '',
+        postalCode: '',
+        country: 'GB',
+        shippingZone: 'uk',
+      },
+      shop,
+      123
+    );
+    expect(tags.filter(([key]) => key === 'email')).toEqual(
+      email.trim() ? [['email', email.trim()]] : []
+    );
+    const message = {
+      kind: 13,
+      pubkey: buyer,
+      decryptedEvent: { kind: 16, pubkey: buyer, created_at: 10, tags },
+    };
+    const threads = new Map([
+      [buyer, { messages: [message] }],
+    ]) as unknown as DMContextType['messages'];
+    expect(orderHistory(threads, shop)).toMatchObject([
+      { id: 'order-1', buyer, label: 'Order placed' },
+    ]);
+  }
 });

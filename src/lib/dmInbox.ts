@@ -27,7 +27,7 @@ export function cacheableMessage(message: { kind: number; id?: string }) {
 // A capped scan resumes at its oldest complete page on the next load.
 export type RelayCheckpoints = Record<
   string,
-  { synced: number; backfill?: { until: number; started: number } }
+  { synced: number; backfill?: { until: number; started: number; skippedBoundary?: boolean } }
 >;
 const overlap = 2 * 24 * 60 * 60;
 // Each relay may return a different time range. A single cursor over merged
@@ -52,6 +52,7 @@ export async function inboxHistory(
       const prior = previous[relay];
       const started = prior?.backfill?.started ?? now;
       let until = prior?.backfill?.until;
+      let skippedBoundary = prior?.backfill?.skippedBoundary ?? false;
       const start = prior ? Math.max(0, prior.synced - overlap) : since;
       try {
         const connection = pool.relay(relay);
@@ -102,16 +103,26 @@ export async function inboxHistory(
             return;
           }
           if (batch.length < limit) {
-            checkpoints[relay] = { synced: started };
+            if (skippedBoundary) {
+              // A full second may conceal more messages. Finish this scan but
+              // retry from the original watermark on the next refresh.
+              complete = false;
+              checkpoints[relay] = { synced: prior?.synced ?? Math.max(0, since) };
+            } else checkpoints[relay] = { synced: started };
             return;
           }
           const oldest = Math.min(...batch.map((e) => e.created_at));
-          if (until !== undefined && oldest >= until) break;
-          until = oldest;
+          if (until !== undefined && oldest >= until) {
+            if (oldest > until || until <= start) break;
+            skippedBoundary = true;
+            until--;
+          } else {
+            until = oldest;
+          }
           if (offset + limit >= limits.total) {
             checkpoints[relay] = {
               synced: prior?.synced ?? Math.max(0, since),
-              backfill: { until: oldest, started },
+              backfill: { until, started, skippedBoundary },
             };
           }
         }
