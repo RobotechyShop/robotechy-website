@@ -6,6 +6,17 @@ and a title. An optional encrypted STL uses a kind 15 reply with an `e` tag for
 the summary. Only associate a file with a request from the same sender and recipient.
 Rebuild the mesh before upload and validate it again before download.
 
+For new submissions the private summary binds its reply via `model-x`,
+the ciphertext SHA-256 digest from the attachment's `x` tag.
+The encrypted kind 15 STL reply can include `t=robotechy-print-model`,
+`filament` (full catalogue name), `infill` (integer percentage) and an optional
+`preview` (256 × 192 baseline JPEG, at most 16,384 base64 characters).
+These are private Robotechy extensions. Keep them off the outer wrap.
+Clients can display the thumbnail offline. Treat it as an untrusted illustration.
+On request, decrypt and verify the attached STL and build the PrusaSlicer 3MF
+locally with those settings. Never infer settings from a newer draft or the
+message text. Older files without settings still support STL download.
+
 A guest uses a fresh signing identity and includes a reply email inside the request.
 Retry reuses the unconfirmed envelopes. Discard cannot undo an accepted message.
 Signed-in customers also receive encrypted copies. File keys and hashes stay inside

@@ -8,6 +8,9 @@ import { defaultFilament, filamentName } from './estimate';
 import { cleanSTL, parseSTL, rotate } from './model';
 import { readProjects, shareProject } from './projects';
 import { prepareRequest } from './request';
+import { printAttachment } from './preview';
+import { printFolders } from './inbox';
+import type { DMContextType } from '@/contexts/DMContext';
 import { fetchModel } from './attachment';
 
 vi.mock('./readModel', () => ({
@@ -79,6 +82,29 @@ describe('print builder', () => {
     expect(nip59.unwrapEvent(envelopes[0], isaac.key).content).toContain(details.email);
     expect(nip59.unwrapEvent(envelopes[1], isaac.key).pubkey).toBe(sender);
     expect(upload).toHaveBeenCalledTimes(1);
+    const [parent, file] = envelopes.map((w) => nip59.unwrapEvent(w, isaac.key));
+    expect(printAttachment(file)).toMatchObject({ filament: project.filament, infill: 30 });
+    expect(JSON.stringify(envelopes)).not.toContain('Neon Green');
+    expect(file.tags).toContainEqual(['e', parent.id, '', 'reply']);
+    expect(parent.tags).toContainEqual(['model-x', file.tags.find((t) => t[0] === 'x')?.[1]]);
+    const threads = new Map([
+      [
+        sender,
+        {
+          messages: [file, parent].map((decryptedEvent) => ({
+            kind: 13,
+            pubkey: sender,
+            decryptedEvent,
+          })),
+        },
+      ],
+    ]) as unknown as DMContextType['messages'];
+    expect(printFolders(threads, isaac.pubkey).get(sender)?.[0]).toMatchObject({
+      file,
+      filament: project.filament,
+      infill: 30,
+    });
+    expect(printFolders(threads, alice.pubkey).size).toBe(0);
   });
   it('includes the selected method and estimate in the encrypted quote without an address', async () => {
     const method = {
@@ -431,4 +457,25 @@ it('falls back to shop relays for an unusable inbox list', async () => {
     content: '',
   });
   expect(inboxRelays([list], isaac.pubkey)).toEqual(SHOP_RELAYS);
+});
+
+it('only accepts bounded inline JPEG frames for a print preview', () => {
+  function preview(data: string) {
+    return printAttachment({
+      kind: 15,
+      tags: [
+        ['file-type', 'model/stl'],
+        ['t', 'robotechy-print-model'],
+        ['preview', data],
+      ],
+    })?.preview;
+  }
+  const frame = Buffer.from('ffd8ffc000110800c0010003012200021101031101ffd9', 'hex');
+  const body = frame.toString('base64');
+  expect(preview(body)).toBe('data:image/jpeg;base64,' + body);
+  frame[7] = 255;
+  expect(preview(frame.toString('base64'))).toBeUndefined();
+  expect(preview('https://example.com/track.jpg')).toBeUndefined();
+  expect(preview(body.repeat(1024))).toBeUndefined();
+  expect(preview('data:image/svg+xml,<svg/>')).toBeUndefined();
 });

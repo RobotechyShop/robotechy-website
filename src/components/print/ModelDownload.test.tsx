@@ -33,3 +33,25 @@ it('passes only the selected revision and its own settings to the exporter', asy
   fireEvent.click(screen.getByRole('button', { name: 'Download STL' }));
   await waitFor(() => expect(downloadModel).toHaveBeenCalledWith(earlier, undefined));
 });
+
+it('exports submitted settings directly from the attachment and rejects third-party images and ambiguous settings', async () => {
+  const tags = [
+    ['file-type', 'model/stl'],
+    ['t', 'robotechy-print-model'],
+    ['filament', 'Prusa PETG Neon Green'],
+    ['infill', '15'],
+    ['preview', 'https://example.com/tracking.jpg'],
+  ];
+  const event = { kind: 15, tags } as NostrEvent;
+  const { rerender } = render(<ModelDownload event={event} />);
+  expect(screen.queryByRole('img')).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'Download 3MF' }));
+  await waitFor(() =>
+    expect(downloadModel).toHaveBeenCalledWith(event, {
+      filament: 'Prusa PETG Neon Green',
+      infill: 15,
+    })
+  );
+  rerender(<ModelDownload event={{ ...event, tags: [...tags, ['infill', '30']] }} />);
+  expect(screen.queryByRole('button', { name: 'Download 3MF' })).toBeNull();
+});
