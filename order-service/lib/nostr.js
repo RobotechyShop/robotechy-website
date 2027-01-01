@@ -254,6 +254,9 @@ export class NostrClient {
         return null;
       }
 
+      // The shop's outgoing history belongs in the inbox UI only.
+      if (seal.pubkey === this.pubkey) return null;
+
       // Step 2: decrypt the seal with the real sender's pubkey -> inner rumor
       const rumorJson = nip44.decrypt(
         seal.content,
@@ -302,7 +305,14 @@ export class NostrClient {
 
     // SimplePool.publish returns an array of promises. Wait for a relay ACK
     // before treating delivery to the buyer as successful.
-    await Promise.any(this.pool.publish(targetRelays, giftWrap, { maxWait: 8000 }));
+    const publish = () => Promise.any(this.pool.publish(targetRelays, giftWrap, { maxWait: 8000 }));
+    try {
+      await publish();
+    } catch {
+      // A lost ACK is ambiguous. Retry the exact encrypted event once, so
+      // relays and recipients deduplicate it without creating a new invoice.
+      await publish();
+    }
 
     // Keep the original buyer p tag inside the encrypted sender copy so the
     // shop can reconstruct the conversation and order status on another device.

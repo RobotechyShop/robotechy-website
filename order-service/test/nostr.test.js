@@ -232,5 +232,7 @@ test('requires buyer delivery and treats sender-copy failure as non-fatal', asyn
   assert.deepEqual(message.tags, [['p', buyer]]);
   assert.deepEqual(nip59.unwrapEvent(published[1], merchantKey), message);
   await assert.rejects(client.sendGiftWrap(buyer, rumor));
-  assert.equal(published.length, 3);
+  assert.equal(published.length, 4);
+  assert.equal(published[2].id, published[3].id);
+  assert.equal(await client.unwrapGiftWrap(published[1]), null);
 });
