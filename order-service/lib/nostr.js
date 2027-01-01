@@ -2,195 +2,54 @@
  * Nostr client for publishing events and subscribing to orders
  */
 
-import { SimplePool, finalizeEvent, nip04, nip19, nip44, nip59 } from 'nostr-tools';
+import { SimplePool, getEventHash, nip59 } from 'nostr-tools';
+import { randomInt, randomUUID } from 'node:crypto';
+import { listedRelays, PublicRelaySocket } from './publicRelay.js';
+import { deadline, SignerTimeout } from './shopSigner.js';
 import WebSocket from 'ws';
 import { isSignedEvent } from './eventArchive.js';
 
 // Set WebSocket for nostr-tools in Node.js environment
 globalThis.WebSocket = WebSocket;
 
-/**
- * Decode nsec to secret key bytes
- * @param {string} nsec - Bech32 encoded secret key
- * @returns {Uint8Array} - 32-byte secret key
- */
-export function decodeNsec(nsec) {
-  const decoded = nip19.decode(nsec);
-  if (decoded.type !== 'nsec') {
-    throw new Error(`Expected nsec, got ${decoded.type}`);
-  }
-  return decoded.data;
-}
+class DecryptUnavailable extends Error {}
+class InvalidCiphertext extends Error {}
 
-/**
- * Derive public key from secret key
- * @param {Uint8Array} secretKey
- * @returns {string} - Hex-encoded public key
- */
-export function getPublicKey(secretKey) {
-  const { getPublicKey: getPubkey } = require('nostr-tools/pure');
-  return getPubkey(secretKey);
-}
+// Only classify explicit payload errors. A generic refusal, lost connection
+// or timeout must never become a permanent acknowledgement.
+const PAYLOAD_ERROR =
+  /^(?:invalid (?:payload length|data length|base64|padding|MAC|ciphertext)|unknown encryption version|payload must be a valid string|bad MAC|MAC verification failed)\b/i;
 
-/**
- * Create a Nostr client instance
- * @param {Uint8Array} secretKey - Merchant's secret key
- * @param {string[]} fallbackRelays - Fallback relays if NIP-65 lookup fails
- */
 export class NostrClient {
-  constructor(secretKey, fallbackRelays) {
-    this.secretKey = secretKey;
+  constructor(signer, fallbackRelays) {
+    this.signer = signer;
     this.fallbackRelays = fallbackRelays;
-    this.pool = new SimplePool();
+    this.pool = new SimplePool({ websocketImplementation: PublicRelaySocket });
     this.relays = [];
     this.pubkey = '';
   }
 
   /**
-   * Initialize the client - derive pubkey and fetch relays
+   * Pin the shop account and discover its public inbox.
    */
   async init() {
-    // Import getPublicKey dynamically (ES module)
-    const { getPublicKey } = await import('nostr-tools/pure');
-    this.pubkey = getPublicKey(this.secretKey);
-    console.log(`[Nostr] Merchant pubkey: ${this.pubkey}`);
-
-    // Try to fetch NIP-65 relay list from fallback relays
-    await this.fetchRelayList();
-
-    console.log(`[Nostr] Connected to ${this.relays.length} relays`);
+    this.pubkey = await deadline(this.signer.getPublicKey());
+    if (!this.fallbackRelays.length) return this;
+    this.relays = [...new Set([...this.fallbackRelays, ...(await this.inbox(this.pubkey))])];
     return this;
   }
 
-  /**
-   * Fetch NIP-65 relay list for merchant
-   */
-  async fetchRelayList() {
+  async inbox(pubkey) {
     try {
-      console.log('[Nostr] Fetching NIP-65 relay list...');
-      const events = await this.pool.querySync(this.fallbackRelays, {
-        kinds: [10002],
-        authors: [this.pubkey],
-        limit: 1,
-      });
-
-      if (events.length > 0) {
-        const relayTags = events[0].tags.filter((t) => t[0] === 'r');
-        const fetchedRelays = relayTags.map((t) => t[1]).filter(Boolean);
-
-        if (fetchedRelays.length > 0) {
-          this.relays = fetchedRelays;
-          console.log(`[Nostr] Using ${fetchedRelays.length} relays from NIP-65`);
-          return;
-        }
-      }
-    } catch (error) {
-      console.warn('[Nostr] Failed to fetch NIP-65 relay list:', error.message);
-    }
-
-    // Fall back to default relays
-    this.relays = this.fallbackRelays;
-    console.log(`[Nostr] Using ${this.fallbackRelays.length} fallback relays`);
-  }
-
-  /**
-   * Fetch a user's NIP-65 relay list
-   * @param {string} pubkey - User's public key
-   * @returns {Promise<string[]>} - Array of relay URLs
-   */
-  async getUserRelays(pubkey) {
-    try {
-      const events = await this.pool.querySync(this.relays, {
-        kinds: [10002],
-        authors: [pubkey],
-        limit: 1,
-      });
-
-      if (events.length > 0) {
-        return events[0].tags
-          .filter((t) => t[0] === 'r')
-          .map((t) => t[1])
-          .filter(Boolean);
-      }
+      const events = await this.pool.querySync(
+        this.fallbackRelays,
+        { kinds: [10050, 10002], authors: [pubkey], limit: 8 },
+        { maxWait: 2500 }
+      );
+      return listedRelays(events, pubkey);
     } catch {
-      console.warn('[Nostr] Failed to fetch recipient relays');
+      return [];
     }
-    return [];
-  }
-
-  /**
-   * Get combined relay set for publishing (merchant + recipient)
-   * @param {string} recipientPubkey
-   * @returns {Promise<string[]>}
-   */
-  async getPublishRelays(recipientPubkey) {
-    const recipientRelays = await this.getUserRelays(recipientPubkey);
-    const combined = new Set([...this.relays, ...recipientRelays]);
-    return Array.from(combined);
-  }
-
-  /**
-   * Sign and publish an event
-   * @param {Partial<import('nostr-tools').Event>} eventTemplate
-   * @param {string[]} [targetRelays] - Optional specific relays to publish to
-   */
-  async publishEvent(eventTemplate, targetRelays) {
-    const event = finalizeEvent(eventTemplate, this.secretKey);
-    const relays = targetRelays || this.relays;
-
-    console.log(`[Nostr] Publishing event ${event.kind} to ${relays.length} relays`);
-
-    const results = await Promise.allSettled(
-      relays.map(async (relay) => {
-        try {
-          await this.pool.publish([relay], event);
-          return { relay, success: true };
-        } catch (err) {
-          // Ignore paid relay errors silently
-          if (err.message?.includes('restricted') || err.message?.includes('Pay on')) {
-            return { relay, success: false, paid: true };
-          }
-          throw err;
-        }
-      })
-    );
-
-    const successes = results.filter((r) => r.status === 'fulfilled' && r.value?.success).length;
-    const failures = results.filter(
-      (r) => r.status === 'rejected' || (r.status === 'fulfilled' && !r.value?.success)
-    ).length;
-
-    if (successes === 0) {
-      throw new Error(`Failed to publish event to any relay`);
-    }
-
-    console.log(
-      `[Nostr] Published to ${successes}/${relays.length} relays (${failures} failed/skipped)`
-    );
-    return event;
-  }
-
-  /**
-   * Send a NIP-04 encrypted DM
-   * @param {string} recipientPubkey
-   * @param {string} content
-   */
-  async sendDM(recipientPubkey, content) {
-    // Encrypt content with NIP-04
-    const encryptedContent = await nip04.encrypt(this.secretKey, recipientPubkey, content);
-
-    const eventTemplate = {
-      kind: 4,
-      content: encryptedContent,
-      tags: [['p', recipientPubkey]],
-      created_at: Math.floor(Date.now() / 1000),
-    };
-
-    // Publish to both merchant and recipient relays
-    const targetRelays = await this.getPublishRelays(recipientPubkey);
-
-    console.log(`[Nostr] Sending DM via ${targetRelays.length} relays`);
-    return this.publishEvent(eventTemplate, targetRelays);
   }
 
   /**
@@ -216,9 +75,16 @@ export class NostrClient {
    * @returns {Omit<import('nostr-tools').Event, 'id'|'sig'> | null} the unsigned
    *   inner rumor (no id/sig), or null if invalid
    */
-  unwrapGiftWrap(giftWrapEvent) {
+  async unwrapGiftWrap(giftWrapEvent) {
     try {
-      if (giftWrapEvent.kind !== 1059) {
+      if (
+        giftWrapEvent.kind !== 1059 ||
+        !giftWrapEvent.tags?.some(([t, v]) => t === 'p' && v === this.pubkey) ||
+        giftWrapEvent.tags.some(
+          ([t, v]) =>
+            (t === 'k' && v === '30078') || (t === 'expiration' && Number(v) <= Date.now() / 1000)
+        )
+      ) {
         return null;
       }
 
@@ -230,10 +96,7 @@ export class NostrClient {
       }
 
       // Step 1: decrypt the wrap with the ephemeral pubkey -> seal (kind 13)
-      const sealJson = nip44.decrypt(
-        giftWrapEvent.content,
-        nip44.getConversationKey(this.secretKey, giftWrapEvent.pubkey)
-      );
+      const sealJson = await this.decryptEnvelope(giftWrapEvent.pubkey, giftWrapEvent.content);
       const seal = JSON.parse(sealJson);
 
       if (seal.kind !== 13) {
@@ -254,28 +117,105 @@ export class NostrClient {
         return null;
       }
 
-      // The shop's outgoing history belongs in the inbox UI only.
-      if (seal.pubkey === this.pubkey) return null;
+      // A signed shop copy cannot be an incoming buyer order.
+      if (
+        seal.pubkey === this.pubkey ||
+        seal.tags?.some(([t, v]) => t === 'expiration' && Number(v) <= Date.now() / 1000)
+      )
+        return null;
 
       // Step 2: decrypt the seal with the real sender's pubkey -> inner rumor
-      const rumorJson = nip44.decrypt(
-        seal.content,
-        nip44.getConversationKey(this.secretKey, seal.pubkey)
-      );
+      const rumorJson = await this.decryptEnvelope(seal.pubkey, seal.content);
       const rumor = JSON.parse(rumorJson);
 
       // Bind the rumor to the seal: the rumor's claimed author must be the seal's
       // (authenticated) sender, or the sender was forged.
-      if (seal.pubkey !== rumor.pubkey) {
+      if (
+        seal.pubkey !== rumor.pubkey ||
+        !rumor.tags?.some((t) => Array.isArray(t) && t[0] === 'p' && t[1] === this.pubkey)
+      ) {
         console.warn('[Nostr] Sender not authenticated (seal/rumor pubkey mismatch)');
         return null;
       }
 
       return rumor;
-    } catch {
+    } catch (error) {
+      if (error instanceof SignerTimeout || error instanceof DecryptUnavailable) throw error;
       console.warn('[Nostr] Failed to unwrap gift wrap');
       return null;
     }
+  }
+
+  async decryptEnvelope(pubkey, ciphertext) {
+    try {
+      return await this.decrypt(pubkey, ciphertext);
+    } catch (error) {
+      if (!(error instanceof InvalidCiphertext)) throw error;
+      // Share a single fresh permission check across a batch of bad wraps.
+      // Never use a previous heartbeat to certify an unrelated rejection.
+      if (!this.probe) {
+        this.probe = deadline(this.checkSigner(), 15000)
+          .then(
+            () => true,
+            () => false
+          )
+          .finally(() => {
+            setTimeout(() => {
+              this.probe = undefined;
+            }, 3000).unref();
+          });
+      }
+      if (!(await this.probe)) throw new DecryptUnavailable();
+      throw error; // The outer unwrap drops invalid data after a healthy probe.
+    }
+  }
+
+  async decrypt(pubkey, ciphertext) {
+    try {
+      const text = await deadline(this.signer.nip44Decrypt(pubkey, ciphertext), 10000);
+      if (typeof text !== 'string' || !text.length) throw new DecryptUnavailable();
+      return text;
+    } catch (error) {
+      if (error instanceof SignerTimeout) throw error;
+      if (PAYLOAD_ERROR.test(typeof error === 'string' ? error : (error?.message ?? '')))
+        throw new InvalidCiphertext();
+      throw new DecryptUnavailable('Remote decryption unavailable');
+    }
+  }
+
+  // Exercise all three delegated permissions locally. Publish nothing.
+  async checkSigner() {
+    const challenge = randomUUID();
+    const encrypted = await deadline(this.signer.nip44Encrypt(this.pubkey, challenge), 5000);
+    if ((await this.decrypt(this.pubkey, encrypted)) !== challenge)
+      throw new DecryptUnavailable('Signer self-test failed');
+    await this.signSeal(encrypted);
+  }
+
+  async wrapFor(recipient, rumor) {
+    if (![14, 16, 17].includes(rumor.kind)) throw new Error('Unsupported shop reply');
+    const now = Math.floor(Date.now() / 1000);
+    const inner = {
+      kind: rumor.kind,
+      tags: rumor.tags,
+      content: rumor.content,
+      created_at: rumor.created_at ?? now,
+      pubkey: this.pubkey,
+    };
+    inner.id = getEventHash(inner);
+    const content = await deadline(this.signer.nip44Encrypt(recipient, JSON.stringify(inner)));
+    return nip59.createWrap(await this.signSeal(content), recipient);
+  }
+
+  async signSeal(content) {
+    const now = Math.floor(Date.now() / 1000);
+    const template = { kind: 13, tags: [], content, created_at: now - randomInt(172800) };
+    const expected = getEventHash({ ...template, pubkey: this.pubkey });
+    const seal = await deadline(this.signer.signEvent(template));
+    if (seal.id !== expected || !isSignedEvent(seal) || getEventHash(seal) !== expected) {
+      throw new Error('Unexpected shop signature');
+    }
+    return seal;
   }
 
   /**
@@ -291,15 +231,11 @@ export class NostrClient {
    * @returns {Promise<import('nostr-tools').Event>} the published gift wrap
    */
   async sendGiftWrap(recipientPubkey, rumor) {
-    // Keep one message ID even if relay delivery crosses a second boundary.
+    // Both recipients must see the same message ID even after a slow relay ACK.
     rumor = { ...rumor, created_at: rumor.created_at ?? Math.floor(Date.now() / 1000) };
-    // nip59.wrapEvent builds rumor (pubkey = merchant, unsigned), seal (kind 13,
-    // signed by merchant, nip44-encrypted to recipient), and wrap (kind 1059,
-    // signed by a fresh ephemeral key, nip44-encrypted to recipient, single
-    // ['p', recipient] tag, randomized past created_at).
-    const giftWrap = nip59.wrapEvent(rumor, this.secretKey, recipientPubkey);
+    const giftWrap = await this.wrapFor(recipientPubkey, rumor);
 
-    const targetRelays = await this.getPublishRelays(recipientPubkey);
+    const targetRelays = [...new Set([...this.relays, ...(await this.inbox(recipientPubkey))])];
 
     console.log(`[Nostr] Sending gift wrap via ${targetRelays.length} relays`);
 
@@ -319,7 +255,7 @@ export class NostrClient {
     // Failure to save a copy must never cause a second invoice to be issued.
     if (recipientPubkey !== this.pubkey) {
       try {
-        const copy = nip59.wrapEvent(rumor, this.secretKey, this.pubkey);
+        const copy = await this.wrapFor(this.pubkey, rumor);
         await Promise.any(this.pool.publish(this.relays, copy, { maxWait: 5000 }));
       } catch {
         console.warn('[Nostr] Buyer delivery succeeded but the shop copy was not confirmed');
@@ -338,56 +274,58 @@ export class NostrClient {
    *   keep this many seconds of lookback. Required for NIP-17 gift wraps, whose
    *   `created_at` is randomized up to 2 days in the past (NIP-59), so a fresh
    *   wrap can carry a timestamp older than the newest one already seen.
-   * @returns {() => void} - Unsubscribe function
+   * @returns {(() => Promise<void>) & {retryDeferred: () => void}} - Polling controls
    */
-  subscribe(filter, onEvent, intervalMs = 5000, sinceLookbackSeconds = 0) {
-    console.log(`[Nostr] Polling for ${JSON.stringify(filter)} every ${intervalMs}ms`);
-
-    const seenEvents = new Set();
-    let isRunning = true;
-    let currentSince = filter.since || Math.floor(Date.now() / 1000);
-
+  subscribe(filter, onEvent, intervalMs = 5000, sinceLookbackSeconds = 0, store) {
+    const batch = new InboxBatch(store);
+    let running = true,
+      timer,
+      active;
+    let since = filter.since || Math.floor(Date.now() / 1000);
     const poll = async () => {
-      if (!isRunning) return;
-
       try {
-        const events = await this.pool.querySync(this.relays, {
-          ...filter,
-          since: currentSince,
-        });
-
-        for (const event of events) {
-          if (!seenEvents.has(event.id)) {
-            seenEvents.add(event.id);
-            onEvent(event);
-          }
-        }
-
-        // Update since to avoid re-fetching old events, keeping a lookback buffer
-        // so randomized-timestamp gift wraps aren't missed (deduped by id below).
-        // Keep the cursor monotonic: NIP-59 randomizes created_at up to 2 days in
-        // the past, so `maxCreatedAt - lookback` is often OLDER than the current
-        // cursor; never move backwards or the query window re-expands every poll.
-        if (events.length > 0) {
-          const maxCreatedAt = Math.max(...events.map((e) => e.created_at));
-          currentSince = Math.max(currentSince, maxCreatedAt - sinceLookbackSeconds);
+        // Dedup entries age out even if the inbox is quiet. Never re-open
+        // older wraps after their order or cancellation record has expired.
+        const pollTime = Math.floor(Date.now() / 1000);
+        if (sinceLookbackSeconds > 0) since = Math.max(since, pollTime - sinceLookbackSeconds);
+        const events = await this.pool.querySync(
+          this.relays,
+          { ...filter, since },
+          { maxWait: 8000 }
+        );
+        if (!running) return;
+        const eligible =
+          sinceLookbackSeconds > 0
+            ? events.filter(
+                (e) =>
+                  Number.isSafeInteger(e.created_at) &&
+                  e.created_at >= since &&
+                  e.created_at <= pollTime
+              )
+            : events;
+        await batch.run(eligible, onEvent, () => running);
+        const now = Math.floor(Date.now() / 1000);
+        for (const event of eligible) {
+          if (Number.isSafeInteger(event.created_at))
+            since = Math.max(since, Math.min(now, event.created_at) - sinceLookbackSeconds);
         }
       } catch {
-        console.warn('[Nostr] Relay poll failed');
+        console.warn('[Nostr] Relay poll incomplete');
       }
-
-      if (isRunning) {
-        setTimeout(poll, intervalMs);
-      }
+      if (running)
+        timer = setTimeout(() => {
+          active = poll();
+        }, intervalMs);
     };
-
-    // Start polling
-    poll();
-
-    return () => {
-      console.log('[Nostr] Stopping poll');
-      isRunning = false;
+    active = poll();
+    const unsubscribe = () => {
+      running = false;
+      clearTimeout(timer);
+      return active;
     };
+    // Only a failed-to-healthy heartbeat transition lifts the backoff.
+    unsubscribe.retryDeferred = () => batch.failures.clear();
+    return unsubscribe;
   }
 
   /**
@@ -395,6 +333,66 @@ export class NostrClient {
    */
   close() {
     console.log('[Nostr] Closing all connections');
-    this.pool.close(this.relays);
+    this.pool.destroy();
+    return this.signer.close();
+  }
+}
+
+// A stalled signer RPC must not block later envelopes or poison the next poll.
+// Retry separately, then quarantine briefly. Outages never mark a wrap invalid.
+export class InboxBatch {
+  constructor(store) {
+    this.store = store;
+    this.seen = new Set();
+    this.failures = new Map();
+  }
+  async run(events, handle, running = () => true, now = Date.now()) {
+    const distinct = new Map();
+    for (const event of events) {
+      if (
+        this.store?.wraps.has(event.id) ||
+        this.seen.has(event.id) ||
+        (this.failures.get(event.id)?.until ?? 0) > now
+      )
+        continue;
+      distinct.set(event.id, event);
+    }
+    const queue = [...distinct.values()]
+      .sort((a, b) => Number(this.failures.has(a.id)) - Number(this.failures.has(b.id)))
+      .slice(0, 32);
+    const complete = [];
+    await Promise.all(
+      Array.from({ length: 3 }, async () => {
+        while (running() && queue.length) {
+          const event = queue.shift();
+          try {
+            // A handler can request a later retry without acknowledging the wrap.
+            if ((await handle(event)) === false) {
+              this.failures.set(event.id, { count: 0, until: now + 60000 });
+              continue;
+            }
+            this.failures.delete(event.id);
+            complete.push(event.id);
+          } catch (error) {
+            const count = (this.failures.get(event.id)?.count ?? 0) + 1;
+            const delay = count < 3 ? 0 : Math.min(6 * 3600000, 300000 * 2 ** (count - 3));
+            this.failures.set(event.id, { count, until: now + delay });
+            console.warn(
+              count >= 3
+                ? '[Nostr] Envelope quarantined temporarily'
+                : error instanceof SignerTimeout
+                  ? '[Nostr] Signer timeout, envelope deferred'
+                  : '[Nostr] Envelope processing deferred'
+            );
+          }
+        }
+      })
+    );
+    while (this.failures.size > 2048) this.failures.delete(this.failures.keys().next().value);
+    if (this.store) this.store.rememberWraps(complete);
+    else {
+      for (const id of complete) this.seen.add(id);
+      while (this.seen.size > 10000) this.seen.delete(this.seen.values().next().value);
+    }
   }
 }

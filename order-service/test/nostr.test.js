@@ -11,6 +11,15 @@ import { NostrClient } from '../lib/nostr.js';
 
 const now = () => Math.floor(Date.now() / 1000);
 
+function testClient(sk) {
+  const client = new NostrClient({
+    nip44Decrypt: async (pk, content) => nip44.decrypt(content, nip44.getConversationKey(sk, pk)),
+    ping: async () => {},
+  }, []);
+  client.pubkey = getPublicKey(sk);
+  return client;
+}
+
 function encryptTo(senderSk, recipientPk, plaintext) {
   return nip44.encrypt(plaintext, nip44.getConversationKey(senderSk, recipientPk));
 }
@@ -80,94 +89,94 @@ function buildGiftWrap({
   return finalizeEvent(wrapTemplate, ephemeralSk);
 }
 
-test('unwrapGiftWrap returns the rumor for a valid, authenticated gift wrap', () => {
+test('unwrapGiftWrap returns the rumor for a valid, authenticated gift wrap', async () => {
   const merchantSk = generateSecretKey();
   const merchantPk = getPublicKey(merchantSk);
   const senderSk = generateSecretKey();
   const senderPk = getPublicKey(senderSk);
 
-  const client = new NostrClient(merchantSk, []);
+  const client = testClient(merchantSk);
   const wrap = buildGiftWrap({ senderSk, merchantPk });
 
-  const rumor = client.unwrapGiftWrap(wrap);
+  const rumor = await client.unwrapGiftWrap(wrap);
   assert.ok(rumor, 'expected a rumor');
   assert.equal(rumor.kind, 16);
   assert.equal(rumor.pubkey, senderPk, 'rumor pubkey is the authenticated sender');
   client.pool.close([]);
 });
 
-test('unwrapGiftWrap rejects a rumor whose pubkey != seal pubkey (spoofing)', () => {
+test('unwrapGiftWrap rejects a rumor whose pubkey != seal pubkey (spoofing)', async () => {
   const merchantSk = generateSecretKey();
   const merchantPk = getPublicKey(merchantSk);
   const attackerSk = generateSecretKey();
   const victimPk = getPublicKey(generateSecretKey());
 
-  const client = new NostrClient(merchantSk, []);
+  const client = testClient(merchantSk);
   // Attacker signs the seal but forges the inner rumor's pubkey to the victim.
   const wrap = buildGiftWrap({ senderSk: attackerSk, merchantPk, rumorPubkey: victimPk });
 
-  const rumor = client.unwrapGiftWrap(wrap);
+  const rumor = await client.unwrapGiftWrap(wrap);
   assert.equal(rumor, null, 'spoofed rumor must be rejected');
   client.pool.close([]);
 });
 
-test('unwrapGiftWrap rejects a seal whose pubkey was reassigned', () => {
+test('unwrapGiftWrap rejects a seal whose pubkey was reassigned', async () => {
   const merchantSk = generateSecretKey();
   const merchantPk = getPublicKey(merchantSk);
   const senderSk = generateSecretKey();
 
-  const client = new NostrClient(merchantSk, []);
+  const client = testClient(merchantSk);
   const wrap = buildGiftWrap({ senderSk, merchantPk, tamperSealPubkey: true });
 
-  const rumor = client.unwrapGiftWrap(wrap);
+  const rumor = await client.unwrapGiftWrap(wrap);
   assert.equal(rumor, null, 'seal with a reassigned (forged) pubkey must be rejected');
   client.pool.close([]);
 });
 
-test("unwrapGiftWrap accepts an UNSIGNED seal (the shop website's format), authenticated by decrypt", () => {
+test("unwrapGiftWrap accepts an UNSIGNED seal (the shop website's format), authenticated by decrypt", async () => {
   const merchantSk = generateSecretKey();
   const merchantPk = getPublicKey(merchantSk);
   const senderSk = generateSecretKey();
 
-  const client = new NostrClient(merchantSk, []);
-  const rumor = client.unwrapGiftWrap(buildGiftWrap({ senderSk, merchantPk, unsignedSeal: true }));
+  const client = testClient(merchantSk);
+  const rumor = await client.unwrapGiftWrap(buildGiftWrap({ senderSk, merchantPk, unsignedSeal: true }));
   assert.ok(rumor);
   assert.equal(rumor.pubkey, getPublicKey(senderSk));
 
   // ...but an unsigned seal with a forged pubkey still fails the decrypt.
-  const forged = client.unwrapGiftWrap(
+  const forged = await client.unwrapGiftWrap(
     buildGiftWrap({ senderSk, merchantPk, unsignedSeal: true, tamperSealPubkey: true })
   );
   assert.equal(forged, null);
   client.pool.close([]);
 });
 
-test('unwrapGiftWrap rejects a SIGNED seal whose signature does not verify', () => {
+test('unwrapGiftWrap rejects a SIGNED seal whose signature does not verify', async () => {
   const merchantSk = generateSecretKey();
   const merchantPk = getPublicKey(merchantSk);
   const senderSk = generateSecretKey();
 
-  const client = new NostrClient(merchantSk, []);
+  const client = testClient(merchantSk);
   const wrap = buildGiftWrap({ senderSk, merchantPk, tamperSealContent: true });
-  assert.equal(client.unwrapGiftWrap(wrap), null);
+  assert.equal(await client.unwrapGiftWrap(wrap), null);
   client.pool.close([]);
 });
 
-test('unwrapGiftWrap rejects a gift wrap whose own signature does not verify', () => {
+test('unwrapGiftWrap rejects a gift wrap whose own signature does not verify', async () => {
   const merchantSk = generateSecretKey();
   const merchantPk = getPublicKey(merchantSk);
   const senderSk = generateSecretKey();
 
-  const client = new NostrClient(merchantSk, []);
+  const client = testClient(merchantSk);
   const wrap = buildGiftWrap({ senderSk, merchantPk });
-  assert.equal(client.unwrapGiftWrap({ ...wrap, created_at: wrap.created_at + 1 }), null);
-  assert.equal(client.unwrapGiftWrap({ ...wrap, sig: undefined }), null);
+  assert.equal(await client.unwrapGiftWrap({ ...wrap, created_at: wrap.created_at + 1 }), null);
+  assert.equal(await client.unwrapGiftWrap({ ...wrap, sig: undefined }), null);
   client.pool.close([]);
 });
 
 test('subscribe keeps the since cursor monotonic (never moves backwards)', async () => {
   const merchantSk = generateSecretKey();
-  const client = new NostrClient(merchantSk, []);
+  const client = testClient(merchantSk);
 
   const sinceCalls = [];
   // Fake pool: always returns an event with an OLD created_at (mimicking a
@@ -183,7 +192,7 @@ test('subscribe keeps the since cursor monotonic (never moves backwards)', async
 
   const startSince = 100000;
   const lookback = 100;
-  const unsub = client.subscribe({ since: startSince }, () => {}, 10, lookback);
+  const unsub = client.subscribe({ since: startSince }, async () => {}, 10, lookback);
 
   // Let a few poll cycles run.
   await new Promise((r) => setTimeout(r, 60));
@@ -195,17 +204,17 @@ test('subscribe keeps the since cursor monotonic (never moves backwards)', async
   }
 });
 
-test('unwrap failure logs a fixed reason without the malformed private contents', (t) => {
+test('unwrap failure logs a fixed reason without the malformed private contents', async (t) => {
   const merchantSk = generateSecretKey();
   const senderSk = generateSecretKey();
-  const client = new NostrClient(merchantSk, []);
+  const client = testClient(merchantSk);
   const wrap = finalizeEvent({
-    kind: 1059, created_at: now(), tags: [],
+    kind: 1059, created_at: now(), tags: [['p', getPublicKey(merchantSk)]],
     content: encryptTo(senderSk, getPublicKey(merchantSk), 'private-contact@example.invalid'),
   }, senderSk);
   const warnings = [];
   t.mock.method(console, 'warn', (...args) => warnings.push(args));
-  assert.equal(client.unwrapGiftWrap(wrap), null);
+  assert.equal(await client.unwrapGiftWrap(wrap), null);
   assert.deepEqual(warnings, [['[Nostr] Failed to unwrap gift wrap']]);
 });
 
@@ -213,10 +222,11 @@ test('requires buyer delivery and treats sender-copy failure as non-fatal', asyn
   const merchantKey = generateSecretKey();
   const buyerKey = generateSecretKey();
   const buyer = getPublicKey(buyerKey);
-  const client = new NostrClient(merchantKey, []);
-  client.pubkey = getPublicKey(merchantKey);
+  const client = testClient(merchantKey);
+  client.signer.nip44Encrypt = async (recipient, text) => encryptTo(merchantKey, recipient, text);
+  client.signer.signEvent = async (template) => finalizeEvent(template, merchantKey);
   client.relays = ['wss://example.invalid'];
-  client.getPublishRelays = async () => client.relays;
+  client.inbox = async () => [];
   const rumor = { kind: 14, tags: [['p', buyer]], content: 'Test invoice' };
   const published = [];
   const sentAt = Date.now();

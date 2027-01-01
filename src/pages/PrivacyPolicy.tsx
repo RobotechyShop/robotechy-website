@@ -48,21 +48,21 @@ const PrivacyPolicy = () => {
             </p>
             <p>
               We use Bitcoin Lightning for payments. Our payment provider creates an invoice using
-              the amount. If the provider accepts invoice comments, our service may also send up to
-              the first eight characters of your order number. We check your payment against that
-              invoice.
+              the amount. Our order processor omits the order number from invoice requests. We check
+              your payment against the invoice.
             </p>
             <p>
               The payment file stores order and receipt references, proof of payment, your Nostr
-              public key, invoice, amount, payment hash, timestamps and any verification link. We
-              exclude the name, delivery address, email, phone and message fields from this file.
-              They remain in the shop’s encrypted messages.
+              public key, invoice, amount, payment hash, timestamps, message identifiers, delivery
+              status and any verification link. We exclude the name, delivery address, email, phone
+              and message fields from this file. They remain in the shop’s encrypted messages.
             </p>
             <p>
               The service uses a two-day window to prevent duplicate processing and a 30-day window
-              for invoices so it can check later payments. It clears expired entries from the
-              payment file when it successfully saves a new order, receipt or invoice. These windows
-              do not apply to messages, logs or backups.
+              for invoices so it can check later payments. If an invoice or a status message still
+              needs delivery, the service can retain the related payment record and your public key
+              for longer. It clears expired entries when it next saves the payment file
+              successfully. These windows do not apply to messages, logs or backups.
             </p>
             <p>
               Earlier versions of our order service could include contact or delivery details in

@@ -99,25 +99,73 @@ The checkout UI supports multiple payment methods:
 - **NWC** - Nostr Wallet Connect
 - **Open in Wallet** - `lightning:` URI link
 
-## Order Service Setup
+## Isolated order processor
 
-The order processing service runs as a Node.js backend:
+Build the website from the root Dockerfile and the private processor from the
+`order-service` directory. The frontend needs only the **public** merchant npub
+for the archiver and the backup volume at `/data/backups`. The processor runs
+without a listening port or wallet spending authority. Its only payment request
+to the LNbits Lightning Address is an LNURL-pay request for the amount.
+It sends no buyer details or order comment to the provider.
+
+### Pair on a trusted workstation
+
+Use Node 22, Proton Pass CLI and a dedicated shop vault. Keep the shop nsec in
+the signer. Use a short-lived, narrowly scoped Pass session and revoke its job
+token from the owner account when done. Never put a Pass token on the server.
+
+1. Create a login in Proton Pass called **Robotechy order processor bunker**.
+   Store the signer-issued `bunker://` URI in its password field. Keep the URI private.
+2. Set `MERCHANT_NPUB` to the verified shop account from `src/lib/merchant.ts`.
+   Set `VAULT` to the shop vault name. In `order-service`, run `npm ci`, then
+   `node provision.mjs create-client "$VAULT"` once. The new client key goes directly
+   into **Robotechy order processor client** in Proton Pass.
+3. Run `node provision.mjs pair "$VAULT"` and approve that client on the signer.
+   Check the account and allow only NIP-44 encrypt/decrypt and signing kind 13.
+   Verify that the signer supports ping and persistent client authorisation.
+   A signer requiring per-request approval will pause automation.
+4. Follow the infrastructure runbook to stream `node provision.mjs export-runtime "$VAULT"`
+   directly through SSH into the host's volatile secret mounts. Never capture this
+   output in logs or a persistent file. It omits the pairing secret. Re-provision
+   after reboot. On compromise, revoke the signer client and replace its key.
+   Removing the Proton token alone does not revoke a paired client.
+
+NIP-46 has no order-only or last-30-days decryption scope. A compromised
+authorised client can ask to decrypt shop messages. The service skips tagged
+projects and expired envelopes, but must open unlabelled wraps to identify orders.
+A host administrator can access both containers. A modified website could steal
+new checkout data before encryption. A separate shop agent may need its own key
+migration. Do not claim the merchant secret has left the host until checked.
+
+## Docker
 
 ```bash
-cd order-service
-cp .env.example .env
-# Edit .env with your merchant nsec and Lightning Address
-npm install
-npm start
+docker build -t robotechy .
+docker build -t robotechy-orders order-service
 ```
 
-### Environment Variables
+Use separate networks. Only the processor mounts the existing persistent
+`/app/order-service/data` volume. It retains deduplication and payment evidence,
+including the buyer public key, without shipping addresses or email. Never run
+two processors against the same shop. Keep the original volume on upgrades.
+The web process reads a separate, read-only status volume at `/run/payment-status`.
+It publishes a fixed availability response and disables checkout if the
+heartbeat is missing or over 150 seconds old. No payment record is shared.
 
-```bash
-MERCHANT_NSEC=nsec1...           # Merchant's secret key
-LIGHTNING_ADDRESS=you@getalby.com # Lightning Address for invoices
-FALLBACK_RELAYS=wss://relay.weeksfamily.me,wss://relay.ditto.pub,wss://relay.primal.net,wss://relay.damus.io,wss://relay.plebeian.market
-```
+The worker uses the public settings in `order-service/.env.example` and two
+read-only secrets. It also discovers public inbox relays via NIP-17 and NIP-65. Ensure the configured
+relays overlap the storefront and customer inboxes. The signer must stay online.
+If delivery fails, the worker retries the original payment request for up to
+15 minutes without minting another invoice. A relay acknowledgement does not
+prove that a buyer has read the message. The worker persists pending status
+notifications with order references and recipient keys so it can retry after
+restart. During a Lightning outage, only the pricing inputs remain in memory.
+The worker reserves the order reference and buyer key before waiting. If the
+worker restarts before invoicing, it sends a cancellation using this record,
+without saving the cart, country or contact fields. It sends an expiry notice
+if the invoice delivery window closes.
+Inspect unresolved deliveries privately with `node expired.mjs` inside the
+worker. See [deployment and recovery](docs/DEPLOYMENT.adoc) before upgrading.
 
 ## Development
 
@@ -130,49 +178,12 @@ npm run build        # Production build
 npm run deploy       # Deploy to Nostr
 ```
 
-## Docker
-
-Build and run as a single container with both frontend and order service:
-
-```bash
-# Build the image
-docker build -t robotechy:latest .
-
-# Run with order service enabled
-docker run -d \
-  -p 3000:3000 \
-  -e MERCHANT_NSEC=nsec1... \
-  -e LIGHTNING_ADDRESS=yourname@getalby.com \
-  -e MERCHANT_NPUB=npub1... \
-  -v robotechy-backups:/data/backups \
-  --name robotechy \
-  robotechy:latest
-
-# Run frontend only (no order processing)
-docker run -d -p 3000:3000 --name robotechy robotechy:latest
-```
-
-The frontend is served on port 3000. The order service connects outbound to Nostr relays (no inbound port needed).
-
-### Environment Variables
-
-| Variable            | Required   | Description                               |
-| ------------------- | ---------- | ----------------------------------------- |
-| `MERCHANT_NSEC`     | For orders | Merchant's Nostr secret key (nsec format) |
-| `LIGHTNING_ADDRESS` | For orders | Lightning Address for invoice generation  |
-| `FALLBACK_RELAYS`   | No         | Comma-separated relay URLs (has defaults) |
-| `MERCHANT_NPUB`     | For backups | Shop public key; enables the event archiver (see [Backups & restore](#backups--restore)) |
-
-Mount a volume at `/data/backups` so the archive survives rebuilds.
-
-If `MERCHANT_NSEC` is not set, the container runs frontend-only mode.
-
 ### When Lightning is down
 
 The order service never exits because the Lightning Address is unset or its backend (e.g. LNbits) is unreachable. It probes `https://<domain>/.well-known/lnurlp/<name>` every minute (`order-service/lib/lightningHealth.js`) and, while that fails:
 
 - holds new orders instead of invoicing them (they are not marked processed, so they are invoiced once Lightning recovers, or after a restart via the 2-day lookback);
-- writes `dist/payments-status.json` (`{"lightning":"ok"|"unavailable","checkedAt":"..."}`, override with `PAYMENTS_STATUS_PATH`), which checkout reads to show "Lightning payments are temporarily unavailable" and disable Place Order. A missing status file never blocks buying.
+- writes the payment heartbeat (`{"lightning":"ok"|"unavailable","checkedAt":"..."}`, override with `PAYMENTS_STATUS_PATH`), which checkout reads to show "Lightning payments are temporarily unavailable" and disable Place Order.
 
 ## Relays
 

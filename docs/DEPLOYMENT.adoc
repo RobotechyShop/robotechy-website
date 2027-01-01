@@ -2,11 +2,10 @@
 :toc: auto
 :toclevels: 2
 
-Production robotechy runs as a Docker container (`robotechy`) in the *apps-stack*
-on the self-hosted *black-panther* box. The container builds from this repo's
-`Dockerfile` and runs *both* the static frontend and the order-service backend
-(the order service can't run on a static/CDN host, which is why we don't deploy
-the build to a static target).
+Deploy the public website and the outbound-only processor as separate containers.
+The tag workflow below updates only the public site. Pin the worker independently
+in the private apps stack. Coordinate the first cutover with the infrastructure
+change and sign-in described in the link:../README.md#isolated-order-processor[operator guide].
 
 [NOTE]
 There is also a `nostr-deploy-cli` (`npm run deploy`) path that publishes a
@@ -152,8 +151,33 @@ keeps the repo, the tag history and the footer version honest.
 == Container reference
 
 * Service `robotechy` in `apps-stack/docker-compose.yml`, published on `8084:3000`.
-* Env: `MERCHANT_NSEC`, `LIGHTNING_ADDRESS`, `FALLBACK_RELAYS` (order service);
-  without the first two it runs frontend-only.
+* The worker receives a pinned shop npub, approved relay list, Lightning Address
+  and read-only remote signer client secrets. It has no published ports.
+* The worker verifies NIP-44 encryption and decryption and signs a kind-13
+  test seal at startup and on each heartbeat. It never publishes the probe.
+  Confirm unattended access to all three methods with a disposable signer
+  and verify that revoking any permission disables checkout.
+* Share only the payment status directory, read-only on the website.
+  The worker runs as 21031:21031. Before cutover stop the old process, verify the
+  existing volume and its protected backup, and confirm this UID can write the
+  data directory, state file and heartbeat directory. Never start a second
+  processor or attach the private data volume to the web service.
+* After a restart, inspect failed deliveries with `node expired.mjs` inside the
+  worker. Its output includes order references. Keep the output private and
+  reconcile payment state before asking a buyer to retry. If recovery fails,
+  stop the processor, keep checkout unavailable and restore a compatible
+  isolated release with the latest state. Never discard pending records.
+* Rehearse the cutover with checkout disabled and the old processor stopped.
+  Keep a protected, read-only copy of the original volume. Test a separate
+  candidate copy as UID/GID 21031 and confirm that deduplication survives
+  a restart. Before accepting traffic, the original can be restored if the
+  checks fail. Once the candidate has processed any order or payment, do
+  not roll back to a stale snapshot. Stop the worker, preserve the latest
+  records and reconcile invoices and pending deliveries before resuming.
+  After reconciliation, once rollback no longer depends on the original
+  volume, securely remove obsolete copies and expired backups, including
+  legacy snapshots containing contact fields. Verify deletion on the backup host.
+  The container CI exercise uses only synthetic data and no network.
 * Volume: mount a named volume at `/app/order-service/data` — it holds the
   order-service dedup store (`.processed.json`), which must survive container
   *rebuilds* (not just restarts). Without it, every deploy wipes the store and

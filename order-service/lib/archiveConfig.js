@@ -1,8 +1,7 @@
 /**
  * Configuration for the event archiver / restore tooling.
  *
- * Deliberately separate from ./config.js: that module requires MERCHANT_NSEC at
- * import time, whereas the archiver only ever needs the shop's PUBLIC key
+ * Deliberately separate from the order processor. The archiver only needs the shop's PUBLIC key
  * (MERCHANT_NPUB). Nothing in the backup path reads, stores or signs with a
  * secret key.
  *

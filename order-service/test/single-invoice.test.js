@@ -34,14 +34,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ProcessedStore } from '../lib/processedStore.js';
 
-// `lib/config.js` calls `requireEnv(...)` at import time and `index.js` imports
-// it, so these must be set BEFORE importing index.js. The merchant key is never
-// decoded here (main() is guarded and does not run on import), so any non-empty
-// values suffice to satisfy the config loader.
-process.env.MERCHANT_NSEC ||= 'nsec-test-placeholder';
 process.env.LIGHTNING_ADDRESS ||= 'robotechy@example.com';
 
-const { handleOrder, retryPendingOrders } = await import('../index.js');
+const { handleOrder, retryPendingOrders, retryDeliveries } = await import('../index.js');
 const { memoryStore, merchantPk, orderRumor, RATES, shopCatalog } =
   await import('./helpers/shop.js');
 
@@ -176,10 +171,10 @@ test('generateInvoice is called exactly once for a single order', async () => {
     1,
     'exactly one invoice must be generated per order (no second invoice)'
   );
-  // ...and it is generated for THIS order's amount and id.
+  // ...and it is generated for the amount alone.
   const [, amountArg, orderIdArg] = generateInvoiceSpy.calls[0];
   assert.equal(amountArg, ORDER_SATS, 'invoice generated for the server-priced amount');
-  assert.equal(orderIdArg, tagValue(order, 'order'), 'invoice generated for this order id');
+  assert.equal(orderIdArg, undefined, 'no buyer reference reaches the provider');
 });
 
 test('the kind-16 card and the kind-14 note both carry the IDENTICAL invoice generateInvoice returned', async () => {
@@ -262,10 +257,15 @@ test('a lost buyer ACK retries one encrypted invoice, never the order', async ()
   const buyerKey = generateSecretKey();
   const buyer = getPublicKey(buyerKey);
   const order = buildOrderRumor({ buyerPubkey: buyer });
-  const client = new NostrClient(merchantSk, []);
+  const { finalizeEvent, nip44 } = await import('nostr-tools');
+  const client = new NostrClient({
+    signEvent: async (template) => finalizeEvent(template, merchantSk),
+    nip44Encrypt: async (pk, text) => nip44.encrypt(text, nip44.getConversationKey(merchantSk, pk)),
+    nip44Decrypt: async (pk, text) => nip44.decrypt(text, nip44.getConversationKey(merchantSk, pk)),
+  }, []);
   client.pubkey = merchantPk;
   client.relays = ['wss://example.invalid'];
-  client.getPublishRelays = async () => client.relays;
+  client.inbox = async () => [];
   const events = [];
   client.pool.publish = (_urls, wrap) => {
     events.push(wrap);
@@ -290,10 +290,15 @@ test('two lost card ACKs still deliver chat and recover the same invoice on repl
   const buyerKey = generateSecretKey();
   const buyer = getPublicKey(buyerKey);
   const order = buildOrderRumor({ buyerPubkey: buyer });
-  const client = new NostrClient(merchantSk, []);
+  const { finalizeEvent, nip44 } = await import('nostr-tools');
+  const client = new NostrClient({
+    signEvent: async (template) => finalizeEvent(template, merchantSk),
+    nip44Encrypt: async (pk, text) => nip44.encrypt(text, nip44.getConversationKey(merchantSk, pk)),
+    nip44Decrypt: async (pk, text) => nip44.decrypt(text, nip44.getConversationKey(merchantSk, pk)),
+  }, []);
   client.pubkey = merchantPk;
   client.relays = ['wss://example.invalid'];
-  client.getPublishRelays = async () => client.relays;
+  client.inbox = async () => [];
   const events = [];
   client.pool.publish = (_urls, wrap) => {
     events.push(wrap);
@@ -364,7 +369,7 @@ test('retries retain only the destination country from the address and keep cont
   assert.equal(generateInvoiceSpy.calls.length, 1);
 });
 
-test('Lightning down: the order is held, not invoiced and not marked processed', async () => {
+test('Lightning down: reserve the held order ID before invoicing', async () => {
   const order = buildOrderRumor();
   const pending = new Map();
   await handleOrder(order, nostrClient, { ...deps(), isLightningHealthy: () => false, pending });
@@ -372,7 +377,7 @@ test('Lightning down: the order is held, not invoiced and not marked processed',
   assert.equal(generateInvoiceSpy.calls.length, 0, 'no invoice while Lightning is down');
   assert.equal(nostrClient.giftWraps.length, 0, 'nothing sent (no cancellation either)');
   const orderId = tagValue(order, 'order');
-  assert.equal(store.hasOrder(orderId), false, 'not in the dedup store, so it is retried');
+  assert.equal(store.hasOrder(orderId), true, 'reserved against replay during the outage');
   assert.equal(pending.size, 1, 'held for retry');
 
   // Recovery: retrying the held order invoices it exactly once, even if the same
@@ -402,7 +407,7 @@ test('Lightning fails mid-order: a failed probe holds the order instead of cance
     pending,
   });
   assert.equal(nostrClient.giftWraps.length, 0, 'no cancellation sent');
-  assert.equal(store.hasOrder(tagValue(order, 'order')), false);
+  assert.equal(store.hasOrder(tagValue(order, 'order')), true);
   assert.equal(pending.size, 1);
   assert.equal(pending.get(tagValue(order, 'order')).countryCode, 'GB');
   assert.ok(!JSON.stringify([...pending.values()]).includes(tagValue(order, 'address')));
@@ -423,4 +428,36 @@ test('invoice failure while Lightning is healthy still cancels the order', async
   const statuses = giftWrapsOfKind(nostrClient, 16);
   assert.equal(statuses.length, 1);
   assert.equal(tagValue(statuses[0].rumor, 'status'), 'cancelled');
+});
+
+test('signer recovery delivers the pending invoice without creating another', async () => {
+  const order = buildOrderRumor();
+  const failed = { ...nostrClient, sendGiftWrap: async () => { throw new Error('offline'); } };
+  await handleOrder(order, failed, deps());
+  const id = tagValue(order, 'order');
+  const record = store.getInvoice(id);
+  assert.equal(record.deliveryPending, true);
+  await retryDeliveries(nostrClient, store);
+  await retryDeliveries(nostrClient, store);
+  await handleOrder(order, nostrClient, deps());
+  assert.equal(generateInvoiceSpy.calls.length, 1);
+  assert.equal(giftWrapsOfKind(nostrClient, 16).length, 1);
+  assert.ok(giftWrapsOfKind(nostrClient, 14)[0].rumor.content.includes(FAKE_BOLT11));
+});
+
+test('a failed readable copy retries only the note without repeating the card', async () => {
+  const order = buildOrderRumor();
+  const send = nostrClient.sendGiftWrap;
+  const failNote = { ...nostrClient, sendGiftWrap: async (pk, rumor) => {
+    if (rumor.kind === 14) throw new Error('offline');
+    return send(pk, rumor);
+  }};
+  await handleOrder(order, failNote, deps());
+  const id = tagValue(order, 'order');
+  const record = store.getInvoice(id);
+  assert.equal(record.cardDelivered,true);
+  await retryDeliveries(nostrClient, store);
+  assert.equal(giftWrapsOfKind(nostrClient,16).length,1);
+  assert.equal(giftWrapsOfKind(nostrClient,14).length,1);
+  assert.equal(store.getInvoice(id).deliveryPending, false);
 });

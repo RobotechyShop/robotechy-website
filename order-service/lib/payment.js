@@ -51,16 +51,32 @@ export function preimageMatches(preimage, paymentHash) {
  * @returns {Promise<boolean | null>} the provider's answer, or null when it
  *   couldn't answer (network error, non-OK HTTP, malformed or ERROR body)
  */
-export async function checkLud21(verifyUrl, { fetch: fetchImpl = fetch } = {}) {
+async function lud21(verifyUrl, { fetch: fetchImpl = fetch } = {}) {
   try {
-    const response = await fetchImpl(verifyUrl, { signal: AbortSignal.timeout(VERIFY_TIMEOUT_MS) });
+    const response = await fetchImpl(verifyUrl, {
+      signal: AbortSignal.timeout(VERIFY_TIMEOUT_MS),
+      redirect: 'error',
+    });
     if (!response.ok) return null;
     const data = await response.json();
     if (data?.status === 'ERROR' || typeof data?.settled !== 'boolean') return null;
-    return data.settled;
+    return data;
   } catch {
     return null;
   }
+}
+
+export async function checkLud21(verifyUrl, deps) {
+  return (await lud21(verifyUrl, deps))?.settled ?? null;
+}
+
+// A bare settled flag is insufficient without an authenticated buyer receipt.
+// Accept a provider preimage only if it proves settlement of this exact invoice.
+export async function settledInvoice(record, deps) {
+  if (!record.verifyUrl) return false;
+  const reply = await lud21(record.verifyUrl, deps);
+  if (!reply?.settled || (reply.pr !== undefined && reply.pr !== record.invoice)) return false;
+  return record.receiptVerified === true || preimageMatches(reply.preimage, record.paymentHash);
 }
 
 /**

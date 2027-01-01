@@ -2,6 +2,8 @@
  * Parse Gamma Markets Kind 16 and Kind 17 events
  */
 
+import { createHash } from 'node:crypto';
+
 // Gamma Markets event kinds
 export const ORDER_PROCESS_KIND = 16;
 export const PAYMENT_RECEIPT_KIND = 17;
@@ -99,16 +101,16 @@ export function parseOrderEvent(event) {
     return null;
   }
 
-  const typeTag = tagList(event).find(t => t[0] === 'type');
+  const typeTag = tagList(event).find((t) => t[0] === 'type');
   if (typeTag?.[1] !== ORDER_MESSAGE_TYPE.ORDER_CREATION) {
     return null;
   }
 
-  const orderTag = tagList(event).find(t => t[0] === 'order');
-  const amountTag = tagList(event).find(t => t[0] === 'amount');
-  const addressTag = tagList(event).find(t => t[0] === 'address');
-  const shippingTag = tagList(event).find(t => t[0] === 'shipping' && typeof t[1] === 'string');
-  const countryTag = tagList(event).find(t => t[0] === 'country' && typeof t[1] === 'string');
+  const orderTag = tagList(event).find((t) => t[0] === 'order');
+  const amountTag = tagList(event).find((t) => t[0] === 'amount');
+  const addressTag = tagList(event).find((t) => t[0] === 'address');
+  const shippingTag = tagList(event).find((t) => t[0] === 'shipping' && typeof t[1] === 'string');
+  const countryTag = tagList(event).find((t) => t[0] === 'country' && typeof t[1] === 'string');
 
   if (typeof orderTag?.[1] !== 'string' || !orderTag[1] || !amountTag) {
     console.warn('[OrderParser] Missing required order or amount tag');
@@ -126,9 +128,9 @@ export function parseOrderEvent(event) {
 
   // Parse item tags: ['item', 'product_ref', 'quantity']. A null quantity is
   // kept (not defaulted) so pricing can cancel the order with a reason.
-  const itemTags = tagList(event).filter(t => t[0] === 'item');
-  const items = itemTags.map(t => ({
-    ref: typeof t[1] === 'string' ? t[1] : '',           // e.g., "30402:pubkey:d-tag"
+  const itemTags = tagList(event).filter((t) => t[0] === 'item');
+  const items = itemTags.map((t) => ({
+    ref: typeof t[1] === 'string' ? t[1] : '', // e.g., "30402:pubkey:d-tag"
     quantity: parseQuantity(t[2]),
   }));
 
@@ -143,8 +145,8 @@ export function parseOrderEvent(event) {
     // Read the address once for legacy orders and conflicting country tags.
     // Keep only pricing and delivery data needed by the payment worker.
     countryCode: destinationCountry({
-      countryCode: countryTag && /^[A-Za-z]{2}$/.test(countryTag[1])
-        ? countryTag[1].toUpperCase() : undefined,
+      countryCode:
+        countryTag && /^[A-Za-z]{2}$/.test(countryTag[1]) ? countryTag[1].toUpperCase() : undefined,
       address: typeof addressTag?.[1] === 'string' ? addressTag[1] : '',
     }),
   };
@@ -160,9 +162,9 @@ export function parsePaymentReceipt(event) {
     return null;
   }
 
-  const orderTag = tagList(event).find(t => t[0] === 'order');
-  const paymentTag = tagList(event).find(t => t[0] === 'payment');
-  const amountTag = tagList(event).find(t => t[0] === 'amount');
+  const orderTag = tagList(event).find((t) => t[0] === 'order');
+  const paymentTag = tagList(event).find((t) => t[0] === 'payment');
+  const amountTag = tagList(event).find((t) => t[0] === 'amount');
 
   if (typeof orderTag?.[1] !== 'string' || !orderTag[1] || !paymentTag) {
     console.warn('[OrderParser] Missing required order or payment tag');
@@ -172,9 +174,9 @@ export function parsePaymentReceipt(event) {
   return {
     orderId: orderTag[1],
     buyerPubkey: event.pubkey,
-    paymentType: paymentTag[1],  // 'lightning' or 'bitcoin'
-    invoice: paymentTag[2],       // BOLT11 invoice
-    preimage: paymentTag[3],      // Payment preimage (proof)
+    paymentType: paymentTag[1], // 'lightning' or 'bitcoin'
+    invoice: paymentTag[2], // BOLT11 invoice
+    preimage: paymentTag[3], // Payment preimage (proof)
     amount: parseInt(amountTag?.[1], 10) || 0,
   };
 }
@@ -194,7 +196,10 @@ export function parsePaymentReceipt(event) {
  * @returns {string}
  */
 export function receiptDedupKey(receipt) {
-  return `${receipt.orderId}:${receipt.preimage}`;
+  // Never store buyer-supplied payment proofs as plaintext dedup keys.
+  return createHash('sha256')
+    .update(JSON.stringify([receipt.buyerPubkey, receipt.orderId, receipt.preimage]))
+    .digest('hex');
 }
 
 /**

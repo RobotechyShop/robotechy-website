@@ -28,7 +28,7 @@ export function writePaymentsStatus(status, filePath = DEFAULT_PAYMENTS_STATUS_P
   const tmpPath = `${filePath}.tmp`;
   try {
     if (!existsSync(dirname(filePath))) {
-      console.warn(`[PaymentsStatus] ${dirname(filePath)} does not exist - not writing status`);
+      console.warn('[PaymentsStatus] Status directory unavailable');
       return false;
     }
     const body = {
@@ -38,8 +38,8 @@ export function writePaymentsStatus(status, filePath = DEFAULT_PAYMENTS_STATUS_P
     writeFileSync(tmpPath, `${JSON.stringify(body)}\n`, 'utf-8');
     renameSync(tmpPath, filePath);
     return true;
-  } catch (error) {
-    console.warn(`[PaymentsStatus] Failed to write ${filePath}:`, error.message);
+  } catch {
+    console.warn('[PaymentsStatus] Status write failed');
     try {
       rmSync(tmpPath, { force: true });
     } catch {
