@@ -288,6 +288,8 @@ export class NostrClient {
    * @returns {Promise<import('nostr-tools').Event>} the published gift wrap
    */
   async sendGiftWrap(recipientPubkey, rumor) {
+    // Keep one message ID even if relay delivery crosses a second boundary.
+    rumor = { ...rumor, created_at: rumor.created_at ?? Math.floor(Date.now() / 1000) };
     // nip59.wrapEvent builds rumor (pubkey = merchant, unsigned), seal (kind 13,
     // signed by merchant, nip44-encrypted to recipient), and wrap (kind 1059,
     // signed by a fresh ephemeral key, nip44-encrypted to recipient, single
@@ -298,27 +300,21 @@ export class NostrClient {
 
     console.log(`[Nostr] Sending gift wrap via ${targetRelays.length} relays`);
 
-    // Publish the already-signed gift wrap directly (don't re-sign with merchant key)
-    const results = await Promise.allSettled(
-      targetRelays.map(async (relay) => {
-        try {
-          await this.pool.publish([relay], giftWrap);
-          return { relay, success: true };
-        } catch (err) {
-          if (err.message?.includes('restricted') || err.message?.includes('Pay on')) {
-            return { relay, success: false, paid: true };
-          }
-          throw err;
-        }
-      })
-    );
+    // SimplePool.publish returns an array of promises. Wait for a relay ACK
+    // before treating delivery to the buyer as successful.
+    await Promise.any(this.pool.publish(targetRelays, giftWrap, { maxWait: 8000 }));
 
-    const successes = results.filter((r) => r.status === 'fulfilled' && r.value?.success).length;
-    if (successes === 0) {
-      throw new Error('Failed to publish gift wrap to any relay');
+    // Keep the original buyer p tag inside the encrypted sender copy so the
+    // shop can reconstruct the conversation and order status on another device.
+    // Failure to save a copy must never cause a second invoice to be issued.
+    if (recipientPubkey !== this.pubkey) {
+      try {
+        const copy = nip59.wrapEvent(rumor, this.secretKey, this.pubkey);
+        await Promise.any(this.pool.publish(this.relays, copy, { maxWait: 5000 }));
+      } catch {
+        console.warn('[Nostr] Buyer delivery succeeded but the shop copy was not confirmed');
+      }
     }
-
-    console.log(`[Nostr] Gift wrap published to ${successes}/${targetRelays.length} relays`);
     return giftWrap;
   }
 
