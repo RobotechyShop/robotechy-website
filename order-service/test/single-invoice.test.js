@@ -250,6 +250,39 @@ test('exactly two gift wraps (one kind-16, one kind-14) go to the buyer, and NO 
   assert.equal(nostrClient.dms.length, 0, 'no NIP-04 (kind 4) DM is sent');
 });
 
+test('a lost buyer ACK retries one encrypted invoice, never the order', async () => {
+  const { generateSecretKey, getPublicKey, nip59 } = await import('nostr-tools');
+  const { NostrClient } = await import('../lib/nostr.js');
+  const { merchantSk } = await import('./helpers/shop.js');
+  const buyerKey = generateSecretKey();
+  const buyer = getPublicKey(buyerKey);
+  const order = buildOrderRumor({ buyerPubkey: buyer });
+  const { finalizeEvent, nip44 } = await import('nostr-tools');
+  const client = new NostrClient({
+    signEvent: async (template) => finalizeEvent(template, merchantSk),
+    nip44Encrypt: async (pk, text) => nip44.encrypt(text, nip44.getConversationKey(merchantSk, pk)),
+    nip44Decrypt: async (pk, text) => nip44.decrypt(text, nip44.getConversationKey(merchantSk, pk)),
+  }, []);
+  client.pubkey = merchantPk;
+  client.relays = ['wss://example.invalid'];
+  client.inbox = async () => [];
+  const events = [];
+  client.pool.publish = (_urls, wrap) => {
+    events.push(wrap);
+    return [events.length === 1 ? Promise.reject(Error('lost ACK')) : Promise.resolve('ok')];
+  };
+  await handleOrder(order, client, deps());
+  await handleOrder(order, client, deps());
+  assert.equal(generateInvoiceSpy.calls.length, 1);
+  assert.equal(events.length, 5);
+  assert.equal(events[0].id, events[1].id);
+  const card = nip59.unwrapEvent(events[0], buyerKey);
+  assert.equal(card.kind, 16);
+  assert.equal(card.tags.find(([name]) => name === 'payment')[2], FAKE_BOLT11);
+  assert.deepEqual(nip59.unwrapEvent(events[2], merchantSk), card);
+  assert.equal(await client.unwrapGiftWrap(events[2]), null);
+});
+
 test('a duplicate order is skipped — no second invoice and no further gift wraps', async () => {
   const order = buildOrderRumor();
   await handleOrder(order, nostrClient, deps());
