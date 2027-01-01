@@ -264,13 +264,10 @@ export function priceOrder(order, catalog, { merchantPubkey, merchantName = 'Rob
   if (!order.shippingRef) return reject('no shipping method was chosen');
   const method = catalog.shippingOptions.get(order.shippingRef);
   const price = parseShippingOptionPrice(method);
-  // Each listing that specifies methods must allow the same selected method.
-  // A missing reference must never broaden the selection to other options.
-  const allowed = listingEvents.every((event) => {
-    const refs = event.tags.filter(([name, ref]) => name === 'shipping_option' && ref);
-    if (!refs.length) return event.tags.find(([name]) => name === 'type')?.[2] !== 'physical';
-    return refs.some(([, ref]) => ref === order.shippingRef);
-  });
+  // Never infer permission to use a method from a missing product tag.
+  const allowed = listingEvents.every((event) =>
+    event.tags.some(([name, ref]) => name === 'shipping_option' && ref === order.shippingRef)
+  );
   if (!price || !allowed) {
     return reject('the chosen shipping method is not available for these items');
   }

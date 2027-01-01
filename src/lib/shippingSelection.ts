@@ -100,19 +100,13 @@ export function collectCartShippingRefs(events: NostrEvent[]): ProductShippingRe
   return Array.from(byRef.values());
 }
 
-/** A physical item must have assigned methods. Only legacy untyped or digital
- * listings without references can use the entire merchant catalogue. */
+/** Only a method explicitly offered by every item can cover the order. */
 export function cartShippingOptions(
   listings: NostrEvent[],
   methods: NostrEvent[]
 ): ShippingOptionData[] {
   if (!listings.length) return [];
-  const restrictions = listings
-    .map(productShippingRefs)
-    .filter(
-      (refs, index) =>
-        refs.length || listings[index].tags.find(([name]) => name === 'type')?.[2] === 'physical'
-    );
+  const restrictions = listings.map(productShippingRefs);
   const extras = new Map(
     collectCartShippingRefs(listings).map(({ ref, extraCost }) => [ref, extraCost])
   );

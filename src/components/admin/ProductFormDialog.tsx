@@ -127,6 +127,7 @@ export function ProductFormDialog({ open, onOpenChange, event }: ProductFormDial
       ? [
           {
             ref: shippingOptionRef(option),
+            free: Number(option.price.amount) === 0,
             label: option.title + ' · ' + formatPriceFromTag(option.price),
           },
         ]
@@ -193,20 +194,39 @@ export function ProductFormDialog({ open, onOpenChange, event }: ProductFormDial
   }, [form.location]);
 
   const handleSubmit = async () => {
+    const current = methods.filter(({ ref }) => selected.includes(ref));
     const errors = validateProductForm(form);
-    if (
-      form.medium === 'physical' &&
-      form.visibility !== 'hidden' &&
-      !methods.some(({ ref }) => selected.includes(ref))
-    ) {
+    if (form.visibility !== 'hidden' && !current.length) {
       errors.push('Select a currently published postage option or save this product as hidden.');
     }
     if (errors.length > 0) {
       toast({ title: 'Please fix the form', description: errors[0], variant: 'destructive' });
       return;
     }
+    // A partial relay response must never silently remove the owner's choices.
+    if (
+      selected.some((ref) => !methods.some((method) => method.ref === ref)) &&
+      !window.confirm(
+        'Some saved postage options are unavailable. Remove them from this product? Cancel to retry later.'
+      )
+    )
+      return;
+    const freeMethods = current.filter((method) => method.free);
+    if (
+      form.medium === 'physical' &&
+      freeMethods.length &&
+      !window.confirm(
+        'Confirm free postage for this physical item and custom print estimates using ' +
+          freeMethods.map((method) => method.label).join(', ') +
+          '?'
+      )
+    )
+      return;
     try {
-      await saveProduct.mutateAsync({ data: form, existing: event });
+      await saveProduct.mutateAsync({
+        data: { ...form, shippingRefs: current.map((method) => method.ref) },
+        existing: event,
+      });
       toast({
         title: isEdit ? 'Product updated' : 'Product published',
         description: `"${form.title}" was published to Nostr.`,
@@ -479,7 +499,7 @@ export function ProductFormDialog({ open, onOpenChange, event }: ProductFormDial
           </Button>
           <Button
             onClick={handleSubmit}
-            disabled={saveProduct.isPending}
+            disabled={saveProduct.isPending || shipping.isLoading || shipping.isError}
             className="bg-robotechy-green text-black hover:bg-robotechy-green/90"
           >
             {saveProduct.isPending && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}

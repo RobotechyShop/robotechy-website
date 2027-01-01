@@ -191,7 +191,7 @@ test('shipping: no unreferenced fallback rate is accepted, even if the amount ma
 });
 
 test('shipping: only explicitly priced methods that cover the destination can be free', () => {
-  const product = listing('medallion', ['60.00', 'GBP']);
+  const product = listing('medallion', ['60.00', 'GBP'], { shipping: [[UK]] });
   const check = (value, countries = ['GB']) => price(
     { amount: 75000 }, shopCatalog([product, shippingOption('ship-uk', value, { countries })])
   );
@@ -208,8 +208,10 @@ test('a physical listing without methods cannot claim an unrelated free delivery
     kind: product.kind, created_at: product.created_at, content: product.content,
     tags: [...product.tags, ['type', 'simple', 'physical']],
   }, merchantSk);
-  const catalog = shopCatalog([physical, shippingOption('ship-uk', ['0', 'GBP'], { countries: ['GB'] })]);
-  assert.match(price({ amount: 75000 }, catalog).reason, /not available/);
+  for (const item of [physical, product]) {
+    const catalog = shopCatalog([item, shippingOption('ship-uk', ['0', 'GBP'], { countries: ['GB'] })]);
+    assert.match(price({ amount: 75000 }, catalog).reason, /not available/);
+  }
 });
 
 test('shipping: missing product references never allow an unrelated published method', () => {

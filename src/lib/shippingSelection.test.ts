@@ -162,7 +162,12 @@ describe('published checkout postage', () => {
     for (const price of [['0'], ['', 'GBP'], ['NaN', 'GBP'], ['-1', 'GBP'], ['2oops', 'GBP']]) {
       expect(cartShippingOptions([listing], [published('uk', price)])).toEqual([]);
     }
-    const methods = cartShippingOptions([productEvent([])], [published('free', ['0', 'GBP'])]);
+    const free = published('free', ['0', 'GBP']);
+    expect(cartShippingOptions([productEvent([])], [free])).toEqual([]);
+    const methods = cartShippingOptions(
+      [productEvent([['shipping_option', '30406:merchant-pubkey:free']])],
+      [free]
+    );
     expect(methods.map(shippingCostFor)).toEqual([{ amount: 0, currency: 'GBP' }]);
   });
 
@@ -172,7 +177,7 @@ describe('published checkout postage', () => {
       ['shipping_option', world],
     ]);
     const methods = [published('uk'), published('world')];
-    const options = cartShippingOptions([listing, second, productEvent([])], methods);
+    const options = cartShippingOptions([listing, second], methods);
     expect(options.map(shippingOptionRef)).toEqual([uk]);
     expect(shippingCostFor(options[0]).amount).toBe(7.5);
     expect(
