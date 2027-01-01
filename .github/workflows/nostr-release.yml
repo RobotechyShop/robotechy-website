@@ -1,0 +1,57 @@
+name: RobotechyShop release note
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published stable release tag to retry
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nostr-release-${{ github.event.release.tag_name || inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  announce:
+    if: >-
+      github.repository == 'RobotechyShop/robotechy-website' &&
+      ((github.event_name == 'release' && !github.event.release.prerelease && !github.event.release.draft) ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: nostr-releases
+    steps:
+      # Release refs are data. Never run a release tag's code with the signing client.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: RobotechyShop/robotechy-website
+          ref: main
+          persist-credentials: false
+          sparse-checkout: .github/nostr
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+      - name: Install locked dependencies and run offline tests
+        working-directory: .github/nostr
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          node checks.mjs
+      - name: Read the exact release
+        env:
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$TAG" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" > "$RUNNER_TEMP/release.json"
+      - name: Request a RobotechyShop signature and publish
+        timeout-minutes: 10
+        env:
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+          NOSTR_RELEASE_CLIENT_KEY: ${{ secrets.NOSTR_RELEASE_CLIENT_KEY }}
+          NOSTR_RELEASE_BUNKER_URI: ${{ secrets.NOSTR_RELEASE_BUNKER_URI }}
+        run: node .github/nostr/publish.mjs "$RUNNER_TEMP/release.json"

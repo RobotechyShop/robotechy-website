@@ -1,7 +1,8 @@
 // NOTE: This file is stable and usually should not be modified.
 // It is important that all functionality in this file is preserved, and should only be modified if explicitly requested.
 
-import { ChevronDown, LogOut, UserIcon, UserPlus, Wallet } from 'lucide-react';
+import { Link } from 'react-router-dom';
+import { FolderOpen, ChevronDown, LogOut, UserIcon, UserPlus, Wallet } from 'lucide-react';
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -60,6 +61,12 @@ export function AccountSwitcher({ onAddAccountClick }: AccountSwitcherProps) {
           </DropdownMenuItem>
         ))}
         <DropdownMenuSeparator />
+        <DropdownMenuItem asChild>
+          <Link to="/custom-3d-prints?projects=mine">
+            <FolderOpen className="mr-2 h-4 w-4" />
+            My Projects
+          </Link>
+        </DropdownMenuItem>
         <WalletModal>
           <DropdownMenuItem
             className="flex items-center gap-2 cursor-pointer p-2 rounded-md"

@@ -82,14 +82,36 @@ const PrivacyPolicy = () => {
             <p>
               Nostr relays are independent servers that carry messages. Encryption protects the
               contents in transit, but the recipients can read them. Relays can see connection
-              details and some routing information. The custom print enquiry form uses NIP-04. For
-              any NIP-04 message, including an enquiry or support request, the content is encrypted
-              but anyone who can read the event can see both public keys and when it was sent.
+              details and some routing information, including recipient keys. For NIP-04 messages,
+              the content is encrypted but both public keys and the time of sending are visible.
+            </p>
+            <p>
+              Custom print requests use encrypted Nostr messages (NIP-17). We receive the design
+              details, print settings, estimate, postage choices and notes you submit. Guests must
+              provide a reply email. Signed-in customers may add one. If you attach a model, your
+              browser rebuilds and encrypts it before uploading it to Blossom. The shop receives the
+              download link and decryption key inside an encrypted message.
             </p>
             <p>
               Public comments and profile information may be copied by anyone. Keep contact
               information and private designs out of public posts. We cannot guarantee deletion of
               copies held by independent relays, other people or their devices.
+            </p>
+          </section>
+
+          <section>
+            <h2>Custom print projects</h2>
+            <p>
+              Unsaved work stays in this tab. Each time you save a project, you share its name,
+              settings, notes and design with RobotechyShop. Isaac can download the model and send
+              you a revision. Saving is separate from requesting a quote. The reply email field is
+              excluded from saved projects.
+            </p>
+            <p>
+              Your browser encrypts models before uploading them to Blossom. Nostr relays store
+              encrypted project records and may see recipient keys and timing. Sign in with the same
+              Nostr account to open available versions on another device. Earlier versions may
+              remain on relays. We cannot guarantee availability, so keep your own backup.
             </p>
           </section>
 
