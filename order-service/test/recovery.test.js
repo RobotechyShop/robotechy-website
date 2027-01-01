@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, rmSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, readFileSync, writeFileSync, statSync, chmodSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { InboxBatch } from '../lib/nostr.js';
@@ -264,4 +264,48 @@ test('held orders recover as one cancellation without storing pricing or deliver
     calls.map((c) => c.status),
     ['cancelled', undefined]
   );
+});
+
+test('import keeps dedup and retry state, strips unrelated fields and replaces stale temporary files', (t) => {
+  const { file, restore } = fixture(t);
+  const now = Math.floor(Date.now() / 1000);
+  const marker = 'synthetic-buyer@example.invalid';
+  const legacy = {
+    orders: { id: now },
+    receipts: { previous: now },
+    invoices: { id: { ...invoice, createdAt: now, email: marker } },
+    actions: { other: { buyerPubkey: buyer, state: 'received', notes: marker } },
+  };
+  writeFileSync(file, JSON.stringify(legacy));
+  writeFileSync(file + '.tmp', 'partial write');
+  chmodSync(file + '.tmp', 0o644);
+  const imported = restore();
+  assert.equal(imported.getInvoice('id').email, undefined);
+  assert.equal(imported.actions.get('other').notes, undefined);
+  imported.save();
+  assert.ok(!readFileSync(file, 'utf8').includes(marker));
+  if (process.platform !== 'win32') assert.equal(statSync(file).mode & 0o777, 0o600);
+  const restarted = restore();
+  assert.ok(restarted.hasOrder('id'));
+  assert.ok(restarted.hasReceipt('previous'));
+  assert.equal(restarted.actions.get('other').state, 'interrupted');
+  assert.throws(() => restarted.addInvoice('id', invoice));
+});
+
+test('a late provider settlement replaces an undelivered cancellation across restarts', async (t) => {
+  const { store, restore, offline, client, calls } = fixture(t);
+  store.addInvoice('id', { ...invoice, deliveryPending: true });
+  store.markDeliveryExpired('id');
+  await retryDeliveries(offline, restore());
+  assert.equal(restore().actions.get('id').state, 'expired');
+  await recheckSettlements(offline, restore(), response({ settled: true, preimage: proof }));
+  assert.equal(restore().actions.get('id').state, 'confirmed');
+  await retryDeliveries(client, restore());
+  await retryDeliveries(client, restore());
+  assert.deepEqual(
+    calls.map((call) => call.status),
+    ['confirmed', undefined]
+  );
+  assert.ok(restore().getInvoice('id').paidAt);
+  assert.equal(restore().actions.size, 0);
 });

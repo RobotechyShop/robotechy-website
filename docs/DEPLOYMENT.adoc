@@ -162,7 +162,15 @@ keeps the repo, the tag history and the footer version honest.
   worker. Its output includes order references. Keep the output private and
   reconcile payment state before asking a buyer to retry. If recovery fails,
   stop the processor, keep checkout unavailable and restore a compatible
-  isolated release with the original state. Never discard pending records.
+  isolated release with the latest state. Never discard pending records.
+* Rehearse the cutover with checkout disabled and the old processor stopped.
+  Keep a protected, read-only copy of the original volume. Test a separate
+  candidate copy as UID/GID 21031 and confirm that deduplication survives
+  a restart. Before accepting traffic, the original can be restored if the
+  checks fail. Once the candidate has processed any order or payment, do
+  not roll back to a stale snapshot. Stop the worker, preserve the latest
+  records and reconcile invoices and pending deliveries before resuming.
+  The container CI exercise uses only synthetic data and no network.
 * Volume: mount a named volume at `/app/order-service/data` — it holds the
   order-service dedup store (`.processed.json`), which must survive container
   *rebuilds* (not just restarts). Without it, every deploy wipes the store and

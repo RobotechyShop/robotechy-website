@@ -19,6 +19,42 @@ jobs:
         run: |
           docker build -t shop-worker order-service
           docker build -t shop-web .
+      - name: Rehearse a legacy volume cutover and pre-traffic rollback
+        run: |
+          set -eu
+          original=$(docker volume create)
+          candidate=$(docker volume create)
+          trap 'docker volume rm "$original" "$candidate" >/dev/null' EXIT
+          docker run --rm --network none --user 0:0 -v "$original:/old" shop-worker sh -ec '
+            umask 077
+            node -e "require(\"node:fs\").writeFileSync(\"/old/.processed.json\",JSON.stringify({
+              orders:{existing:Math.floor(Date.now()/1000)},receipts:{},invoices:{}
+            }))"
+          '
+          docker run --rm --network none --user 0:0 -v "$original:/old:ro" -v "$candidate:/new" shop-worker sh -ec '
+            cp /old/.processed.json /new/.processed.json
+            chown 21031:21031 /new /new/.processed.json
+            chmod 700 /new
+            chmod 600 /new/.processed.json
+          '
+          run_store() {
+            docker run --rm --network none --read-only --cap-drop ALL \
+              -v "$candidate:/app/order-service/data" shop-worker node --input-type=module -e '
+                import { ProcessedStore } from "./lib/processedStore.js";
+                import assert from "node:assert/strict";
+                const store = new ProcessedStore();
+                assert.equal(store.hasOrder("existing"), true);
+                if (process.argv[1] === "first") store.addOrder("probe");
+                else assert.equal(store.hasOrder("probe"), true);
+              ' "$1"
+          }
+          run_store first
+          run_store restart
+          # The original must still open cleanly without the candidate-only probe.
+          docker run --rm --network none --read-only --user 0:0 -v "$original:/old:ro" shop-worker node -e '
+            const state = JSON.parse(require("node:fs").readFileSync("/old/.processed.json"));
+            require("node:assert/strict").deepEqual(Object.keys(state.orders), ["existing"]);
+          '
       - name: Verify isolation and unavailable checkout
         run: |
           docker run --rm --network none --read-only --cap-drop ALL shop-worker sh -ec '

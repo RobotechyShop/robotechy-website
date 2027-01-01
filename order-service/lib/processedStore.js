@@ -34,6 +34,30 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
  */
 export const INVOICE_MAX_AGE_SECONDS = 30 * 24 * 60 * 60;
 
+// Only payment and retry fields survive a legacy import. Never copy
+// unrecognised fields into the next snapshot or an in-memory retry.
+const invoiceFields = [
+  'invoice',
+  'paymentHash',
+  'amountSats',
+  'buyerPubkey',
+  'createdAt',
+  'paidAt',
+  'verifyUrl',
+  'deliveryExpired',
+  'deliveryPending',
+  'cardDelivered',
+  'receiptVerified',
+  'expiryNotified',
+];
+const actionFields = ['buyerPubkey', 'state', 'statusSent'];
+
+function selectFields(record, fields) {
+  return Object.fromEntries(
+    fields.filter((key) => Object.hasOwn(record, key)).map((key) => [key, record[key]])
+  );
+}
+
 /**
  * Keep only well-formed invoice records from the persisted JSON. The receipt
  * check trusts these fields. Reject the whole file if an entry is broken.
@@ -126,6 +150,8 @@ export class ProcessedStore {
       }
       this.invoices = validInvoiceEntries(data.invoices);
       if (Object.keys(data.invoices || {}).length !== this.invoices.size) throw Error();
+      for (const [id, record] of this.invoices)
+        this.invoices.set(id, selectFields(record, invoiceFields));
       this.actions = new Map(Object.entries(data.actions || {}));
       for (const [id, a] of this.actions) {
         if (
@@ -146,6 +172,7 @@ export class ProcessedStore {
         // A provider request may already have run but no invoice was made payable.
         // Cancel the interrupted order explicitly rather than issue a second invoice.
         if (a.state === 'received') a.state = 'interrupted';
+        this.actions.set(id, selectFields(a, actionFields));
       }
       // Recover cancellations for delivery failures recorded by earlier builds.
       for (const [id, r] of this.invoices) {
@@ -204,7 +231,9 @@ export class ProcessedStore {
       // The data/ directory may not exist yet (fresh checkout, or an empty
       // just-created Docker volume) — create it before the first write.
       mkdirSync(dirname(this.filePath), { recursive: true });
-      writeFileSync(tmpPath, JSON.stringify(data), { mode: 0o600, flush: true });
+      // A stale file from a previous UID may have broader permissions.
+      rmSync(tmpPath, { force: true });
+      writeFileSync(tmpPath, JSON.stringify(data), { flag: 'wx', mode: 0o600, flush: true });
       renameSync(tmpPath, this.filePath);
       return true;
     } catch (error) {
