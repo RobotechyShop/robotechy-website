@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { describe, expect, it } from 'vitest';
-import { cleanSTL, parseSTL } from './model';
+import { cleanSTL, parseSTL, rotate } from './model';
 
 const a = [0, 0, 0],
   b = [12, 0, 0],
@@ -65,6 +65,27 @@ describe.each([
     expect(model.volume).toBeCloseTo(reference.volume);
     expect(model.area).toBeCloseTo(reference.area);
     expect(parseSTL(cleanSTL(model))).toEqual(model);
+    for (const axis of [0, 1, 2]) {
+      const turned = rotate(model, axis);
+      expect(parseSTL(cleanSTL(turned))).toEqual(turned);
+    }
+  });
+
+  it('rejects competing seam subdivisions with no matching long edge', () => {
+    const p = [3, 0, 0],
+      q = [8, 0, 0];
+    // The two sides divide a-b at different points. Neither kept face
+    // spans a-b, so applying either hint alone cannot restore the join.
+    const faces = [
+      [a, c, p],
+      [p, c, b],
+      [a, q, d],
+      [q, b, d],
+      ...tetrahedron.slice(2),
+      [b, a, p],
+      [a, b, q],
+    ];
+    expect(() => parseSTL(encode(faces))).toThrow(/closed/);
   });
 
   it('rejects missing faces, overlapping edges and inconsistent winding', () => {

@@ -187,6 +187,7 @@ export function parseSTL(buffer: ArrayBuffer): Model {
     const v = vertex(b.fromArray(positions, i + 3));
     const w = vertex(c.fromArray(positions, i + 6));
     const normal = b.sub(a).cross(c.sub(a));
+    // Reject any new collapsed face introduced by a seam split.
     if (!normal.lengthSq())
       throw new Error('This STL has a zero-area triangle. Repair the mesh and export it again.');
     edge(u, v);
