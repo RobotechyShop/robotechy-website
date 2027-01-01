@@ -299,7 +299,11 @@ async function processOrder(
   // Skip if already processed (persisted across restarts to avoid re-invoicing).
   // An issued-invoice record outlives the 2-day dedup entry, so a replayed
   // order id is still recognised and never overwrites the original invoice.
-  if (store.hasOrder(order.orderId) || store.getInvoice?.(order.orderId)) {
+  const issued = store.getInvoice?.(order.orderId);
+  if (issued?.deliveryPending && issued.buyerPubkey === order.buyerPubkey) {
+    return deliverInvoice(nostrClient, store, order.orderId, issued);
+  }
+  if (store.hasOrder(order.orderId) || issued) {
     console.log('[Order] Skipping duplicate order');
     return;
   }
@@ -363,6 +367,7 @@ async function processOrder(
       amountSats: amount,
       buyerPubkey: order.buyerPubkey,
       verifyUrl: generated.verify,
+      deliveryPending: true,
     });
   } catch {
     console.error(`[Order] Invoice failed: ${invoiceStage}`);
@@ -379,44 +384,54 @@ async function processOrder(
     return;
   }
 
+  await deliverInvoice(nostrClient, store, order.orderId, store.getInvoice(order.orderId));
+}
+
+// Persist each acknowledgement separately. An ambiguous timeout must not
+// suppress the other format or cause another Lightning invoice to be issued.
+const delivering = new Set();
+async function deliverInvoice(client, store, id, record) {
+  if (!record?.deliveryPending || record.paidAt || delivering.has(id)) return;
+  const { amountSats, invoice, buyerPubkey, createdAt } = record;
+  if (Date.now() / 1000 - createdAt >= 900) return;
+  delivering.add(id);
   try {
-    // Build the Kind 16 Type 2 payment request rumor and gift-wrap it to the buyer.
-    // The structured invoice data lives in the rumor tags; we fold a human-readable
-    // note into the content. No plaintext event and no NIP-04 DM are published -
-    // the whole payment request rides inside the encrypted NIP-17 gift wrap.
-    const paymentRequestRumor = createPaymentRequestEvent(
-      order.orderId,
-      order.buyerPubkey,
-      amount,
-      invoice
-    );
-    paymentRequestRumor.content = formatInvoiceNote(order.orderId, amount);
+    if (!record.cardDelivered) {
+      const card = createPaymentRequestEvent(id, buyerPubkey, amountSats, invoice);
+      card.created_at = createdAt;
+      card.content = formatInvoiceNote(id, amountSats);
+      try {
+        await client.sendGiftWrap(buyerPubkey, card);
+        store.markCardDelivered(id);
+      } catch {
+        console.warn('[Order] Invoice card unconfirmed');
+      }
+    }
+    if (!record.chatDelivered && !store.getInvoice(id)?.paidAt) {
+      try {
+        await client.sendGiftWrap(buyerPubkey, {
+          kind: 14,
+          created_at: createdAt,
+          content: formatInvoiceChatNote(id, amountSats, invoice),
+          tags: [
+            ['p', buyerPubkey],
+            ['order', id],
+          ],
+        });
+        store.markChatDelivered(id);
+      } catch {
+        console.warn('[Order] Invoice message unconfirmed');
+      }
+    }
+  } finally {
+    delivering.delete(id);
+  }
+}
 
-    console.log(`[Order] Sending gift-wrapped payment request to buyer...`);
-    await nostrClient.sendGiftWrap(order.buyerPubkey, paymentRequestRumor);
-
-    // ALSO deliver the SAME invoice as a gift-wrapped NIP-17 kind-14 chat note.
-    // Generic NIP-17 clients (0xchat, Amethyst DM view) can't render the kind-16
-    // order card, so they'd never show the invoice; the kind-14 fallback makes the
-    // raw BOLT11 visible (and tappable) there. Crucially it reuses `invoice` — the
-    // one and only invoice generated above — and carries the SAME ['order', id]
-    // tag as the kind-16 event so rich clients can correlate/dedupe the two. This
-    // is safe re #7: one BOLT11 settles once; a second pay attempt simply fails.
-    const invoiceChatRumor = {
-      kind: 14,
-      content: formatInvoiceChatNote(order.orderId, amount, invoice),
-      tags: [
-        ['p', order.buyerPubkey],
-        ['order', order.orderId],
-      ],
-    };
-
-    console.log(`[Order] Sending gift-wrapped kind-14 invoice note to buyer...`);
-    await nostrClient.sendGiftWrap(order.buyerPubkey, invoiceChatRumor);
-
-    console.log('[Order] Payment request sent');
-  } catch {
-    console.error('[Order] Failed to send payment request');
+export async function retryDeliveries(client, store = processedStore) {
+  for (const [id, record] of store.invoices) {
+    if (record.deliveryPending && !record.paidAt)
+      await deliverInvoice(client, store, id, record);
   }
 }
 
@@ -623,6 +638,12 @@ async function main() {
     5000,
     TWO_DAYS_IN_SECONDS
   );
+
+  const retry = () => retryDeliveries(nostrClient).catch(() =>
+    console.warn('[Order] Invoice retry incomplete')
+  );
+  retry();
+  setInterval(retry, 60000).unref();
 
   // Handle graceful shutdown
   process.on('SIGINT', () => {

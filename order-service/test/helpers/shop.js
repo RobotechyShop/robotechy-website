@@ -122,7 +122,15 @@ export function memoryStore() {
     getInvoice: (id) => invoices.get(id),
     addInvoice: (id, record) => {
       if (invoices.has(id)) throw new Error('already invoiced');
-      invoices.set(id, { ...record, createdAt: 1 });
+      invoices.set(id, { ...record, createdAt: Math.floor(Date.now() / 1000) });
+    },
+    markCardDelivered(id) {
+      const r = invoices.get(id);
+      invoices.set(id, { ...r, cardDelivered: true, deliveryPending: !r.chatDelivered });
+    },
+    markChatDelivered(id) {
+      const r = invoices.get(id);
+      invoices.set(id, { ...r, chatDelivered: true, deliveryPending: !r.cardDelivered });
     },
     markPaid: (id) => invoices.set(id, { ...invoices.get(id), paidAt: 2 }),
   };
