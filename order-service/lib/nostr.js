@@ -177,7 +177,8 @@ export class NostrClient {
       return text;
     } catch (error) {
       if (error instanceof SignerTimeout) throw error;
-      if (PAYLOAD_ERROR.test(error?.message ?? '')) throw new InvalidCiphertext();
+      if (PAYLOAD_ERROR.test(typeof error === 'string' ? error : (error?.message ?? '')))
+        throw new InvalidCiphertext();
       throw new DecryptUnavailable('Remote decryption unavailable');
     }
   }
@@ -273,7 +274,7 @@ export class NostrClient {
    *   keep this many seconds of lookback. Required for NIP-17 gift wraps, whose
    *   `created_at` is randomized up to 2 days in the past (NIP-59), so a fresh
    *   wrap can carry a timestamp older than the newest one already seen.
-   * @returns {() => void} - Unsubscribe function
+   * @returns {(() => Promise<void>) & {retryDeferred: () => void}} - Polling controls
    */
   subscribe(filter, onEvent, intervalMs = 5000, sinceLookbackSeconds = 0, store) {
     const batch = new InboxBatch(store);
@@ -317,11 +318,14 @@ export class NostrClient {
         }, intervalMs);
     };
     active = poll();
-    return () => {
+    const unsubscribe = () => {
       running = false;
       clearTimeout(timer);
       return active;
     };
+    // Only a failed-to-healthy heartbeat transition lifts the backoff.
+    unsubscribe.retryDeferred = () => batch.failures.clear();
+    return unsubscribe;
   }
 
   /**

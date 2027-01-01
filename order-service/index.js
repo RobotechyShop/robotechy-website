@@ -650,8 +650,10 @@ async function main() {
     }
     try {
       if (!initial) await deadline(nostrClient.checkSigner(), 15000);
-      if (misses && lightningMonitor.isHealthy() && !stopping)
-        track(retryPendingOrders(nostrClient));
+      if (misses && !stopping) {
+        unsubGiftWraps.retryDeferred();
+        if (lightningMonitor.isHealthy()) track(retryPendingOrders(nostrClient));
+      }
       misses = 0;
     } catch (error) {
       report('signer heartbeat', error);

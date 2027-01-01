@@ -457,6 +457,8 @@ test('corrupt wraps are retired after a shared healthy probe, never during signe
     },
     nip44Decrypt: async (pk, data) => {
       decryptions++;
+      // BunkerSigner forwards NIP-46 error strings without wrapping them.
+      if (data === 'malformed') return Promise.reject('invalid MAC');
       if (denied && pk === merchantPk) throw Error('denied');
       return nip44.decrypt(data, nip44.getConversationKey(merchantSk, pk));
     },
@@ -488,4 +490,26 @@ test('corrupt wraps are retired after a shared healthy probe, never during signe
   const before = decryptions;
   await run(restore());
   assert.equal(decryptions, before);
+});
+
+test('a recovered signer can process deferred orders on the next poll', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1800000000000 });
+  const client = new NostrClient({}, []);
+  client.pool.querySync = async () => [{ id: 'deferred', created_at: 1800000000 }];
+  let attempts = 0;
+  const stop = client.subscribe({}, async () => {
+    if (++attempts <= 3) throw new SignerTimeout();
+  });
+  await new Promise(setImmediate);
+  const poll = async () => {
+    t.mock.timers.tick(5000);
+    await new Promise(setImmediate);
+  };
+  for (let i = 0; i < 4; i++) await poll();
+  assert.equal(attempts, 3);
+  stop.retryDeferred();
+  await poll();
+  await poll();
+  await stop();
+  assert.equal(attempts, 4);
 });
