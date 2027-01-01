@@ -31,7 +31,14 @@ import {
   type ProductFormData,
   type ProductVisibility,
 } from '@/lib/productAdmin';
-import { getCurrencyOptions } from '@/lib/productUtils';
+import {
+  getCurrencyOptions,
+  formatPriceFromTag,
+  parseShippingOptionEvent,
+} from '@/lib/productUtils';
+import { shippingOptionRef } from '@/lib/shippingSelection';
+import { useMerchantShippingOptions } from '@/hooks/useMerchantShippingOptions';
+import { Checkbox } from '@/components/ui/checkbox';
 import { PRODUCT_LOCATIONS } from '@/lib/productLocations';
 
 interface ProductFormDialogProps {
@@ -64,6 +71,7 @@ const EMPTY_FORM: ProductFormData = {
   stock: '',
   productType: 'simple',
   medium: 'physical',
+  shippingRefs: [],
   location: '',
   categories: [],
 };
@@ -112,6 +120,19 @@ export function ProductFormDialog({ open, onOpenChange, event }: ProductFormDial
   const { mutateAsync: uploadFile, isPending: isUploading } = useUploadFile();
 
   const [form, setForm] = useState<ProductFormData>(EMPTY_FORM);
+  const shipping = useMerchantShippingOptions(open);
+  const methods = (shipping.data ?? []).flatMap((item) => {
+    const option = parseShippingOptionEvent(item);
+    return option
+      ? [
+          {
+            ref: shippingOptionRef(option),
+            label: option.title + ' · ' + formatPriceFromTag(option.price),
+          },
+        ]
+      : [];
+  });
+  const selected = form.shippingRefs ?? [];
   const [categoryInput, setCategoryInput] = useState('');
 
   // Reset the form whenever the dialog opens (edit -> hydrate, create -> blank).
@@ -173,6 +194,13 @@ export function ProductFormDialog({ open, onOpenChange, event }: ProductFormDial
 
   const handleSubmit = async () => {
     const errors = validateProductForm(form);
+    if (
+      form.medium === 'physical' &&
+      form.visibility !== 'hidden' &&
+      !methods.some(({ ref }) => selected.includes(ref))
+    ) {
+      errors.push('Select a currently published postage option or save this product as hidden.');
+    }
     if (errors.length > 0) {
       toast({ title: 'Please fix the form', description: errors[0], variant: 'destructive' });
       return;
@@ -413,6 +441,36 @@ export function ProductFormDialog({ open, onOpenChange, event }: ProductFormDial
               </Select>
             </div>
           </div>
+          <fieldset className="space-y-2">
+            <legend className="text-sm font-medium">Postage options</legend>
+            <p className="text-sm text-muted-foreground">
+              Choose the methods available for this product. Only select online delivery for digital
+              items.
+            </p>
+            {shipping.isLoading ? (
+              <p className="text-sm">Loading postage options…</p>
+            ) : (
+              !methods.length && (
+                <p className="text-sm">
+                  No methods available. Check Shipping options in the owner toolbar.
+                </p>
+              )
+            )}
+            {methods.map(({ ref, label }) => (
+              <label key={ref} className="flex items-center gap-2 text-sm">
+                <Checkbox
+                  checked={selected.includes(ref)}
+                  onCheckedChange={(checked) =>
+                    set(
+                      'shippingRefs',
+                      checked ? [...selected, ref] : selected.filter((value) => value !== ref)
+                    )
+                  }
+                />
+                {label}
+              </label>
+            ))}
+          </fieldset>
         </div>
 
         <DialogFooter>

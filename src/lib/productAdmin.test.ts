@@ -349,3 +349,28 @@ describe('validation', () => {
     );
   });
 });
+
+describe('assigning published postage methods', () => {
+  const local = '30406:shop:local';
+  const express = '30406:shop:express';
+  it('adds checked methods to a listing and preserves surcharges on retained methods', () => {
+    const created = buildProductEvent({ ...baseProduct, shippingRefs: [local, express] });
+    expect(tagsNamed(created.tags, 'shipping_option')).toEqual([
+      ['shipping_option', local],
+      ['shipping_option', express],
+    ]);
+    const event = { ...created, pubkey: 'shop', sig: '', id: 'item' };
+    event.tags.find(([key, ref]) => key === 'shipping_option' && ref === local)!.push('2.00');
+    const form = productEventToFormData(event);
+    expect(form.shippingRefs).toEqual([local, express]);
+    const updated = buildProductEvent({ ...form, shippingRefs: [local] }, event);
+    expect(tagsNamed(updated.tags, 'shipping_option')).toEqual([
+      ['shipping_option', local, '2.00'],
+    ]);
+  });
+  it('requires a selection for physical listings going on sale', () => {
+    const product = { ...baseProduct, shippingRefs: [] };
+    expect(validateProductForm(product).join()).toContain('postage');
+    expect(validateProductForm({ ...product, visibility: 'hidden' })).toEqual([]);
+  });
+});

@@ -268,7 +268,8 @@ export function priceOrder(order, catalog, { merchantPubkey, merchantName = 'Rob
   // A missing reference must never broaden the selection to other options.
   const allowed = listingEvents.every((event) => {
     const refs = event.tags.filter(([name, ref]) => name === 'shipping_option' && ref);
-    return !refs.length || refs.some(([, ref]) => ref === order.shippingRef);
+    if (!refs.length) return event.tags.find(([name]) => name === 'type')?.[2] !== 'physical';
+    return refs.some(([, ref]) => ref === order.shippingRef);
   });
   if (!price || !allowed) {
     return reject('the chosen shipping method is not available for these items');

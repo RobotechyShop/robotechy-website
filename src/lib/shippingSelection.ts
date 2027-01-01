@@ -100,14 +100,19 @@ export function collectCartShippingRefs(events: NostrEvent[]): ProductShippingRe
   return Array.from(byRef.values());
 }
 
-/** Unrestricted listings impose no extra constraint. Never substitute an
- * unrelated merchant option if a product's referenced method is missing. */
+/** A physical item must have assigned methods. Only legacy untyped or digital
+ * listings without references can use the entire merchant catalogue. */
 export function cartShippingOptions(
   listings: NostrEvent[],
   methods: NostrEvent[]
 ): ShippingOptionData[] {
   if (!listings.length) return [];
-  const restrictions = listings.map(productShippingRefs).filter((refs) => refs.length);
+  const restrictions = listings
+    .map(productShippingRefs)
+    .filter(
+      (refs, index) =>
+        refs.length || listings[index].tags.find(([name]) => name === 'type')?.[2] === 'physical'
+    );
   const extras = new Map(
     collectCartShippingRefs(listings).map(({ ref, extraCost }) => [ref, extraCost])
   );

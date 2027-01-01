@@ -19,6 +19,7 @@ import { parseOrderEvent, parseSatAmount, MAX_ORDER_SATS } from '../lib/orderPar
 import {
   listing,
   merchantPk,
+  merchantSk,
   orderRumor,
   RATES,
   ref,
@@ -199,6 +200,16 @@ test('shipping: only explicitly priced methods that cover the destination can be
     assert.equal(check(value).ok, false);
   }
   assert.equal(check(['0', 'GBP'], []).ok, false);
+});
+
+test('a physical listing without methods cannot claim an unrelated free delivery option', () => {
+  const product = listing('medallion', ['60.00', 'GBP']);
+  const physical = finalizeEvent({
+    kind: product.kind, created_at: product.created_at, content: product.content,
+    tags: [...product.tags, ['type', 'simple', 'physical']],
+  }, merchantSk);
+  const catalog = shopCatalog([physical, shippingOption('ship-uk', ['0', 'GBP'], { countries: ['GB'] })]);
+  assert.match(price({ amount: 75000 }, catalog).reason, /not available/);
 });
 
 test('shipping: missing product references never allow an unrelated published method', () => {

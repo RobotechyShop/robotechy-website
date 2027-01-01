@@ -151,6 +151,8 @@ describe('published checkout postage', () => {
   });
 
   it('never substitutes another option when a referenced rate cannot be resolved', () => {
+    const physical = productEvent([['type', 'simple', 'physical']]);
+    expect(cartShippingOptions([physical], [published('online', ['0', 'GBP'])])).toEqual([]);
     expect(cartShippingOptions([listing], [])).toEqual([]);
     expect(cartShippingOptions([listing], [published('other', ['0', 'GBP'])])).toEqual([]);
     expect(cartShippingOptions([listing], [{ ...published('uk'), pubkey: 'another' }])).toEqual([]);

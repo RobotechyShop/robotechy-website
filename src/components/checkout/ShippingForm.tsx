@@ -158,8 +158,8 @@ export function ShippingForm({
             className="text-sm text-muted-foreground"
             data-testid="no-published-shipping"
           >
-            No published postage options are available for these items. Please try again later or
-            contact the shop.
+            No published postage option covers this order. Try ordering items separately or contact
+            the shop.
           </p>
         ) : !countryCode ? (
           <p className="text-sm text-muted-foreground">Select your country first.</p>
