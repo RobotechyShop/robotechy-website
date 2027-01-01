@@ -1,0 +1,8 @@
+{
+  "name": "robotechy-release-notes",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "nostr-tools": "2.23.12"
+  }
+}
