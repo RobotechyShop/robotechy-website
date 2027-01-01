@@ -153,6 +153,10 @@ keeps the repo, the tag history and the footer version honest.
 * Service `robotechy` in `apps-stack/docker-compose.yml`, published on `8084:3000`.
 * The worker receives a pinned shop npub, approved relay list, Lightning Address
   and read-only remote signer client secrets. It has no published ports.
+* The worker verifies NIP-44 encryption and decryption and signs a kind-13
+  test seal at startup and on each heartbeat. It never publishes the probe.
+  Confirm unattended access to all three methods with a disposable signer
+  and verify that revoking any permission disables checkout.
 * Share only the payment status directory, read-only on the website.
   The worker runs as 21031:21031. Before cutover stop the old process, verify the
   existing volume and its protected backup, and confirm this UID can write the

@@ -13,6 +13,12 @@ import { isSignedEvent } from './eventArchive.js';
 globalThis.WebSocket = WebSocket;
 
 class DecryptUnavailable extends Error {}
+class InvalidCiphertext extends Error {}
+
+// Only classify explicit payload errors. A generic refusal, lost connection
+// or timeout must never become a permanent acknowledgement.
+const PAYLOAD_ERROR =
+  /^(?:invalid (?:payload length|data length|base64|padding|MAC|ciphertext)|unknown encryption version|payload must be a valid string|bad MAC|MAC verification failed)\b/i;
 
 export class NostrClient {
   constructor(signer, fallbackRelays) {
@@ -90,7 +96,7 @@ export class NostrClient {
       }
 
       // Step 1: decrypt the wrap with the ephemeral pubkey -> seal (kind 13)
-      const sealJson = await this.decrypt(giftWrapEvent.pubkey, giftWrapEvent.content);
+      const sealJson = await this.decryptEnvelope(giftWrapEvent.pubkey, giftWrapEvent.content);
       const seal = JSON.parse(sealJson);
 
       if (seal.kind !== 13) {
@@ -119,7 +125,7 @@ export class NostrClient {
         return null;
 
       // Step 2: decrypt the seal with the real sender's pubkey -> inner rumor
-      const rumorJson = await this.decrypt(seal.pubkey, seal.content);
+      const rumorJson = await this.decryptEnvelope(seal.pubkey, seal.content);
       const rumor = JSON.parse(rumorJson);
 
       // Bind the rumor to the seal: the rumor's claimed author must be the seal's
@@ -140,15 +146,38 @@ export class NostrClient {
     }
   }
 
+  async decryptEnvelope(pubkey, ciphertext) {
+    try {
+      return await this.decrypt(pubkey, ciphertext);
+    } catch (error) {
+      if (!(error instanceof InvalidCiphertext)) throw error;
+      // Share a single fresh permission check across a batch of bad wraps.
+      // Never use a previous heartbeat to certify an unrelated rejection.
+      if (!this.probe) {
+        this.probe = deadline(this.checkSigner(), 15000)
+          .then(
+            () => true,
+            () => false
+          )
+          .finally(() => {
+            setTimeout(() => {
+              this.probe = undefined;
+            }, 3000).unref();
+          });
+      }
+      if (!(await this.probe)) throw new DecryptUnavailable();
+      throw error; // The outer unwrap drops invalid data after a healthy probe.
+    }
+  }
+
   async decrypt(pubkey, ciphertext) {
     try {
       const text = await deadline(this.signer.nip44Decrypt(pubkey, ciphertext), 10000);
       if (typeof text !== 'string' || !text.length) throw new DecryptUnavailable();
       return text;
     } catch (error) {
-      // A remote denial cannot reliably be distinguished from corrupt
-      // ciphertext. Let InboxBatch retry and quarantine without acknowledging.
       if (error instanceof SignerTimeout) throw error;
+      if (PAYLOAD_ERROR.test(error?.message ?? '')) throw new InvalidCiphertext();
       throw new DecryptUnavailable('Remote decryption unavailable');
     }
   }
@@ -342,7 +371,8 @@ export class InboxBatch {
             complete.push(event.id);
           } catch (error) {
             const count = (this.failures.get(event.id)?.count ?? 0) + 1;
-            this.failures.set(event.id, { count, until: count >= 3 ? now + 300000 : now });
+            const delay = count < 3 ? 0 : Math.min(6 * 3600000, 300000 * 2 ** (count - 3));
+            this.failures.set(event.id, { count, until: now + delay });
             console.warn(
               count >= 3
                 ? '[Nostr] Envelope quarantined temporarily'

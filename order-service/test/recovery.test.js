@@ -444,3 +444,48 @@ test('a responsive signer without decrypt permission cannot acknowledge an order
   await new InboxBatch(restore()).run([wrap], receive);
   assert.deepEqual(handled, ['order']);
 });
+
+test('corrupt wraps are retired after a shared healthy probe, never during signer denial', async (t) => {
+  const { store, restore } = fixture(t);
+  let denied = true;
+  let probes = 0;
+  let decryptions = 0;
+  const signer = {
+    nip44Encrypt: async (pk, text) => {
+      probes++;
+      return nip44.encrypt(text, nip44.getConversationKey(merchantSk, pk));
+    },
+    nip44Decrypt: async (pk, data) => {
+      decryptions++;
+      if (denied && pk === merchantPk) throw Error('denied');
+      return nip44.decrypt(data, nip44.getConversationKey(merchantSk, pk));
+    },
+    signEvent: async (template) => finalizeEvent(template, merchantSk),
+  };
+  const wraps = ['junk', 'malformed'].map((content) =>
+    finalizeEvent(
+      {
+        kind: 1059,
+        created_at: Math.floor(Date.now() / 1000),
+        tags: [['p', merchantPk]],
+        content,
+      },
+      generateSecretKey()
+    )
+  );
+  const run = async (journal) => {
+    const client = new NostrClient(signer, []);
+    client.pubkey = merchantPk;
+    await new InboxBatch(journal).run(wraps, (event) => client.unwrapGiftWrap(event));
+  };
+  await run(store);
+  assert.equal(probes, 1);
+  assert.equal(restore().wraps.size, 0);
+  denied = false;
+  await run(restore());
+  assert.equal(probes, 2);
+  assert.equal(restore().wraps.size, 2);
+  const before = decryptions;
+  await run(restore());
+  assert.equal(decryptions, before);
+});
