@@ -1,4 +1,5 @@
 import type { NostrEvent, NostrSigner } from '@nostrify/nostrify';
+import { shopConversation } from './print/owner';
 
 export interface DecryptedMessage extends NostrEvent {
   decryptedContent?: string;
@@ -17,21 +18,33 @@ interface NIP17ProcessingResult {
   sealEvent: NostrEvent; // Return the seal so we can cache it
 }
 
+// Any customer can send a rumor. Validate its shape before rendering the
+// shop's inbox or reading commerce tags, including after a cache restore.
+export function validRumor(event: NostrEvent) {
+  return (
+    typeof event?.content === 'string' &&
+    Number.isSafeInteger(event.created_at) &&
+    Array.isArray(event.tags) &&
+    event.tags.every((tag) => Array.isArray(tag) && tag.every((value) => typeof value === 'string'))
+  );
+}
+
 export async function readGiftWrap(
   event: NostrEvent,
   user: { pubkey: string; signer: NostrSigner } | undefined,
-  reportError: (error: Error) => void
+  reportError: (error: Error) => void,
+  retry?: (id: string) => void
 ): Promise<NIP17ProcessingResult> {
-  // Application records are queried and verified separately. They must
-  // never enter the chat cache or trigger signer prompts on inbox sync.
-  if (event.tags.some(([k, v]) => k === 'k' && v === '30078')) {
-    return {
-      processedMessage: { ...event, content: '', decryptedContent: '', ignored: true },
-      conversationPartner: event.pubkey,
-      sealEvent: event,
-    };
-  }
-  if (!user?.signer?.nip44) {
+  const ignore = () => ({
+    processedMessage: { ...event, content: '', decryptedContent: '', ignored: true },
+    conversationPartner: event.pubkey,
+    sealEvent: event,
+  });
+  // Project records must never enter the chat cache or prompt for inbox decryption.
+  if (event.tags.some(([k, v]) => k === 'k' && v === '30078')) return ignore();
+  const cipher = user?.signer?.nip44;
+  if (!user || !cipher) {
+    retry?.(event.id);
     return {
       processedMessage: {
         ...event,
@@ -44,9 +57,19 @@ export async function readGiftWrap(
     };
   }
 
+  // A remote signer can be unavailable at either layer. Only signer
+  // failures need retrying. An invalid decoded payload stays invalid.
+  const decrypt = async (key: string, content: string) => {
+    try {
+      return await cipher.decrypt(key, content);
+    } catch (error) {
+      retry?.(event.id);
+      throw error;
+    }
+  };
   try {
     // Decrypt using the ephemeral sender's pubkey (event.pubkey)
-    const sealContent = await user.signer.nip44.decrypt(event.pubkey, event.content);
+    const sealContent = await decrypt(event.pubkey, event.content);
     const sealEvent = JSON.parse(sealContent) as NostrEvent;
 
     if (sealEvent.kind !== 13) {
@@ -62,17 +85,13 @@ export async function readGiftWrap(
       };
     }
 
-    // Sender authentication. NOTE: canonical NIP-59 uses a SIGNED kind-13
-    // seal, but this app makes an app-specific choice — its seal is built
-    // without `id`/`sig` (only the gift wrap is signed, with an ephemeral
-    // key). So we do NOT signature-verify the seal (a previous
-    // verifyEvent(sealEvent) here rejected EVERY message). Instead, auth
-    // relies on NIP-44 decrypt + pubkey binding: the seal content is
-    // encrypted with the real sender's key, so it only decrypts when keyed
-    // to the genuine `sealEvent.pubkey` (a forged pubkey fails), and the
-    // rumor↔seal pubkey match below rejects any remaining spoof.
-    const messageContent = await user.signer.nip44.decrypt(sealEvent.pubkey, sealEvent.content);
+    // Unwrap only the routing layer of unrelated gift wraps. Support
+    // legacy unsigned seals via NIP-44 sender binding and inner pubkey checks.
+    if (sealEvent.pubkey !== user.pubkey && !shopConversation(user.pubkey, sealEvent.pubkey))
+      return ignore();
+    const messageContent = await decrypt(sealEvent.pubkey, sealEvent.content);
     const messageEvent = JSON.parse(messageContent) as NostrEvent;
+    if (!validRumor(messageEvent)) throw new Error('Invalid message format');
 
     // Authenticate the sender: in NIP-59 the seal (kind 13) pubkey is the
     // authenticated sender, so the inner rumor's pubkey MUST match the seal's
@@ -133,6 +152,13 @@ export async function readGiftWrap(
       conversationPartner = sealEvent.pubkey;
     }
 
+    if (!shopConversation(user.pubkey, conversationPartner)) return ignore();
+    const recipients = messageEvent.tags.filter((t) => t[0] === 'p');
+    if (
+      recipients.length !== 1 ||
+      recipients[0][1] !== (messageEvent.pubkey === user.pubkey ? conversationPartner : user.pubkey)
+    )
+      return ignore();
     return {
       processedMessage: {
         ...messageEvent,

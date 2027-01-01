@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from 'react';
-
+import { Link } from 'react-router-dom';
 import { Search } from 'lucide-react';
 import { Input } from '@/components/ui/input';
 import { Badge } from '@/components/ui/badge';
@@ -47,7 +47,7 @@ function VersionHistory({
               {version.notes && <p className="break-words whitespace-pre-wrap">{version.notes}</p>}
             </div>
             <div className="flex flex-wrap items-center gap-2">
-              {version.file && <ModelDownload event={version.file} />}
+              {version.file && <ModelDownload event={version.file} project={version} />}
               {onOpenVersion && (
                 <button
                   type="button"
@@ -192,7 +192,14 @@ export function ProjectList({
                   timeStyle: 'short',
                 })}
               </p>
-              {row.customer && <CustomerIdentity customer={row.customer} />}
+              {row.customer && (
+                <Link
+                  className="block pt-1 hover:underline"
+                  to={'/my-customers#' + row.customer.pubkey}
+                >
+                  <CustomerIdentity customer={row.customer} />
+                </Link>
+              )}
               {row.notes &&
                 (row.type === 'Print request' || row.notes.length > 130 ? (
                   <details className="text-sm pt-1">

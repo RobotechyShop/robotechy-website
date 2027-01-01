@@ -11,6 +11,7 @@ import RefundPolicy from './pages/RefundPolicy';
 import ShippingPolicy from './pages/ShippingPolicy';
 import TermsOfService from './pages/TermsOfService';
 
+const MyCustomers = lazy(() => import('./pages/MyCustomers'));
 const Custom3DPrints = lazy(() => import('./pages/Custom3DPrints'));
 
 export function AppRouter() {
@@ -22,6 +23,7 @@ export function AppRouter() {
       <Routes>
         <Route path="/" element={<Index />} />
         <Route path="/story" element={<Story />} />
+        <Route path="/my-customers" element={<MyCustomers />} />
         <Route path="/custom-3d-prints" element={<Custom3DPrints />} />
         <Route path="/privacy-policy" element={<PrivacyPolicy />} />
         <Route path="/refund-policy" element={<RefundPolicy />} />

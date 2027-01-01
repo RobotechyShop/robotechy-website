@@ -116,6 +116,21 @@ const PrivacyPolicy = () => {
           </section>
 
           <section>
+            <h2>Shop messages</h2>
+            <p>
+              The customer inbox shows conversations with RobotechyShop. Your signer may need to
+              open the outer envelope of other messages to identify the sender. Anyone who controls
+              the shop key, including the order service, can decrypt shop messages and shared
+              projects.
+            </p>
+            <p>
+              When you send a picture, your browser resizes it, converts it to JPEG and encrypts it
+              before uploading it to Blossom. The sender and recipient receive encrypted access
+              details. Keep sensitive information out of pictures.
+            </p>
+          </section>
+
+          <section>
             <h2>Your browser and other services</h2>
             <p>
               This site uses browser storage for your basket, preferences, sign-in and message

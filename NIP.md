@@ -41,3 +41,14 @@ and files can remain on third-party services or become unavailable. Publishing
 requires at least one relay acknowledgment per recipient.
 No public or unencrypted fallback is used. Old experimental local drafts are
 not automatically uploaded or deleted.
+
+## Shop chat images
+
+Both participants can attach a JPEG or PNG (up to 10 MB and 24 MP). The browser
+re-encodes it as JPEG, removing the original filename and metadata. A temporary
+signer uploads ciphertext. NIP-17 kind 15 carries the URL and encryption tags
+inside the sealed message. Optional alt text holds the caption. The recipient
+chooses whether to fetch the image. The temporary preview is scoped to the chat.
+
+The current shop worker has the merchant key and can also read these messages.
+A remote signer with general decryption permissions has the same exposure.

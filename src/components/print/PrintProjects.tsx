@@ -208,7 +208,7 @@ export function PrintProjects({
                   ...sharedRow(item),
                   actions: (
                     <>
-                      {item.file && <ModelDownload event={item.file} />}
+                      {item.file && <ModelDownload event={item.file} project={item} />}
                       <Button size="sm" disabled={busy} onClick={() => open(item)}>
                         Open
                       </Button>

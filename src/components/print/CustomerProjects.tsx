@@ -227,7 +227,7 @@ export function ShopProjectList({
             customer: individual ? undefined : customer,
             actions: (
               <>
-                {item.file && <ModelDownload event={item.file} />}
+                {item.file && <ModelDownload event={item.file} project={item} />}
                 {(!individual || item.projectId) && (
                   <SendDialog customer={customer} project={item} />
                 )}

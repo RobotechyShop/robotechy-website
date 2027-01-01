@@ -5,6 +5,7 @@
  */
 
 import { test } from 'node:test';
+import { orderRumor } from './helpers/shop.js';
 import assert from 'node:assert/strict';
 import {
   parseOrderEvent,
@@ -61,4 +62,13 @@ test('malformed (non-array) tags are skipped, never thrown on', () => {
   assert.equal(parsePaymentReceipt(rumor).orderId, 'order-1');
   const order = { kind: 16, pubkey: 'b'.repeat(64), content: '', tags: [['type', '1'], null] };
   assert.doesNotThrow(() => parseOrderEvent(order));
+});
+
+test('orders without a backup email parse identically and do not expose the email to pricing', () => {
+  const order = orderRumor({ amount: 123 });
+  const withEmail = parseOrderEvent(order);
+  assert.equal(withEmail?.amount, 123);
+  assert.equal('email' in withEmail, false);
+  order.tags = order.tags.filter(([key]) => key !== 'email');
+  assert.deepEqual(parseOrderEvent(order), withEmail);
 });

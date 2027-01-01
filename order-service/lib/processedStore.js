@@ -213,7 +213,7 @@ export class ProcessedStore {
    *   re-invoiced, even after its dedup entry expires) or the record can't be
    *   persisted; either way the caller must not send the invoice
    */
-  addInvoice(orderId, { invoice, paymentHash, amountSats, buyerPubkey, verifyUrl }) {
+  addInvoice(orderId, { invoice, paymentHash, amountSats, buyerPubkey, verifyUrl, deliveryPending }) {
     if (this.invoices.has(orderId)) {
       throw new Error(`Order ${orderId.slice(0, 8)} already has an invoice`);
     }
@@ -223,6 +223,7 @@ export class ProcessedStore {
       amountSats,
       buyerPubkey,
       ...(verifyUrl ? { verifyUrl } : {}),
+      ...(deliveryPending ? { deliveryPending: true } : {}),
       createdAt: Math.floor(Date.now() / 1000),
     });
     this.prune();
@@ -230,6 +231,23 @@ export class ProcessedStore {
       this.invoices.delete(orderId);
       throw new Error(`Could not persist the invoice record for order ${orderId.slice(0, 8)}`);
     }
+  }
+
+  markCardDelivered(id) {
+    this.recordDelivery(id, 'cardDelivered');
+  }
+
+  markChatDelivered(id) {
+    this.recordDelivery(id, 'chatDelivered');
+  }
+
+  recordDelivery(id, field) {
+    const record = this.invoices.get(id);
+    if (!record?.deliveryPending || record.paidAt) return;
+    const updated = { ...record, [field]: true };
+    updated.deliveryPending = !(updated.cardDelivered && updated.chatDelivered);
+    this.invoices.set(id, updated);
+    this.save();
   }
 
   /** Mark an order's invoice as paid (confirmed), so later receipts are no-ops. */
