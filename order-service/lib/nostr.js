@@ -177,7 +177,8 @@ export class NostrClient {
    * @returns {Promise<import('nostr-tools').Event>} the published gift wrap
    */
   async sendGiftWrap(recipientPubkey, rumor) {
-    rumor = { created_at: Math.floor(Date.now() / 1000), ...rumor };
+    // Both recipients must see the same message ID even after a slow relay ACK.
+    rumor = { ...rumor, created_at: rumor.created_at ?? Math.floor(Date.now() / 1000) };
     const giftWrap = await this.wrapFor(recipientPubkey, rumor);
 
     const targetRelays = [...new Set([...this.relays, ...(await this.inbox(recipientPubkey))])];
