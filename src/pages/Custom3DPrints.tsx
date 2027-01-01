@@ -16,6 +16,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { CountryCombobox } from '@/components/checkout/CountryCombobox';
+import { useProducts } from '@/hooks/useProducts';
 import { useMerchantShippingOptions } from '@/hooks/useMerchantShippingOptions';
 import { postageOptions, postageLabel, deliveredTotal, type Postage } from '@/lib/print/postage';
 import { Header } from '@/components/Header';
@@ -82,7 +83,8 @@ function PrintWorkspace() {
   const [methodId, setMethodId] = useState('');
   const [submittedPostage, setSubmittedPostage] = useState<Postage>();
   const shipping = useMerchantShippingOptions(!!country);
-  const rates = postageOptions(shipping.data ?? [], country);
+  const products = useProducts({ enabled: !!country });
+  const rates = postageOptions(shipping.data ?? [], country, products.data ?? []);
   const method = submittedPostage
     ? submittedPostage.method
     : rates.find((rate) => rate.id === methodId);
@@ -486,7 +488,7 @@ function PrintWorkspace() {
                   </div>
                 ) : (
                   <p role="status" className="text-sm text-muted-foreground">
-                    {shipping.isLoading
+                    {shipping.isLoading || products.isLoading
                       ? 'Checking postage…'
                       : 'No published rate for this destination. Isaac will confirm postage.'}
                   </p>

@@ -12,7 +12,7 @@ const CATALOG_QUERY_WAIT_MS = 8000;
  * @param {{ querySync: Function }} pool - a nostr-tools SimplePool (it also
  *   verifies signatures on receipt; buildVerifiedCatalog re-checks regardless)
  * @param {string[]} relays
- * @param {{ items: Array<{ ref: string }> }} order
+ * @param {{ items: Array<{ ref: string }>, shippingRef?: string }} order
  * @param {string} merchantPubkey
  * @returns {Promise<ReturnType<typeof buildVerifiedCatalog>>}
  * @throws when no relay returned anything at all — a relay outage must leave
@@ -51,5 +51,9 @@ export async function loadCatalog(pool, relays, order, merchantPubkey) {
   if (listings.length === 0) {
     throw new Error('Catalog unavailable: no relay returned the ordered listings');
   }
-  return buildVerifiedCatalog(events, merchantPubkey);
+  const catalog = buildVerifiedCatalog(events, merchantPubkey);
+  if (order.shippingRef && !catalog.shippingOptions.size) {
+    throw new Error('Catalog unavailable: no verified shipping options');
+  }
+  return catalog;
 }

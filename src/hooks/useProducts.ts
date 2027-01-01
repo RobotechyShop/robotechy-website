@@ -7,6 +7,7 @@ interface ProductFilter {
   collectionId?: string;
   category?: string;
   limit?: number;
+  enabled?: boolean;
 }
 
 function validateProduct(event: NostrEvent): boolean {
@@ -38,6 +39,7 @@ export function useProducts(filter: ProductFilter = {}) {
   }
 
   return useShopQuery({
+    enabled: filter.enabled,
     queryKey: ['products', MERCHANT_PUBKEY, collectionId, category, limit],
     filters: [productFilter],
     derive: (events) =>

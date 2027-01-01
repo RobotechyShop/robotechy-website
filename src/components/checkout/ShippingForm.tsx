@@ -22,70 +22,6 @@ import { formatPrice } from '@/lib/productUtils';
 import type { ShippingInfo } from '@/lib/cartTypes';
 import type { ShippingOptionData } from '@/lib/productUtils';
 
-// Legacy fallback zones, used ONLY when the merchant has no kind-30406 options
-// at all. Their costs are now charged like real options; `countries` uses ISO
-// codes so country-first filtering applies to them too ([] = worldwide).
-const EU_COUNTRIES = [
-  'AT',
-  'BE',
-  'BG',
-  'HR',
-  'CY',
-  'CZ',
-  'DK',
-  'EE',
-  'FI',
-  'FR',
-  'DE',
-  'GR',
-  'HU',
-  'IE',
-  'IS',
-  'IT',
-  'LI',
-  'LT',
-  'LU',
-  'LV',
-  'MT',
-  'NL',
-  'NO',
-  'PL',
-  'PT',
-  'RO',
-  'SE',
-  'SI',
-  'SK',
-  'ES',
-  'CH',
-];
-
-const DEFAULT_SHIPPING_OPTIONS: ShippingOptionData[] = [
-  {
-    id: 'uk',
-    title: 'UK',
-    price: { amount: '0', currency: 'GBP' },
-    countries: ['GB'],
-    regions: [],
-    pubkey: '',
-  },
-  {
-    id: 'europe',
-    title: 'Europe',
-    price: { amount: '15', currency: 'GBP' },
-    countries: EU_COUNTRIES,
-    regions: [],
-    pubkey: '',
-  },
-  {
-    id: 'worldwide',
-    title: 'Worldwide',
-    price: { amount: '25', currency: 'GBP' },
-    countries: [], // worldwide
-    regions: [],
-    pubkey: '',
-  },
-];
-
 const shippingSchema = z.object({
   countryCode: z.string().min(1, 'Please select your country'),
   shippingZone: z.string().min(1, 'Please select a shipping method'),
@@ -107,8 +43,8 @@ interface ShippingFormProps {
   /** Lightning payments are down: keep the form usable but block ordering. */
   paymentsUnavailable?: boolean;
   currency?: string;
-  /** Real kind-30406 options for this cart (falls back to legacy zones). */
-  shippingOptions?: ShippingOptionData[];
+  /** Published kind-30406 options eligible for this cart. */
+  shippingOptions: ShippingOptionData[];
   /** True while the real options are still resolving from relays. */
   optionsLoading?: boolean;
   /** Cart items subtotal, for the subtotal/shipping/total summary row. */
@@ -120,14 +56,10 @@ export function ShippingForm({
   isSubmitting,
   paymentsUnavailable = false,
   currency = 'GBP',
-  shippingOptions,
+  shippingOptions: options,
   optionsLoading = false,
   subtotal,
 }: ShippingFormProps) {
-  // Use the merchant's real options when available; legacy zones otherwise.
-  const options =
-    shippingOptions && shippingOptions.length > 0 ? shippingOptions : DEFAULT_SHIPPING_OPTIONS;
-
   const {
     register,
     handleSubmit,
@@ -148,10 +80,10 @@ export function ShippingForm({
   const countryCode = watch('countryCode');
   const selectedZone = watch('shippingZone');
 
-  // Only methods that ship to the selected country ([] countries = worldwide).
+  // Only methods that ship to the selected country.
   const availableOptions = useMemo(
-    () => (countryCode ? filterShippingOptions(options, countryCode) : []),
-    [options, countryCode]
+    () => (!optionsLoading && countryCode ? filterShippingOptions(options, countryCode) : []),
+    [optionsLoading, options, countryCode]
   );
 
   const selectedOption = availableOptions.find((option) => option.id === selectedZone);
@@ -185,9 +117,7 @@ export function ShippingForm({
       country: countryName(data.countryCode),
       countryCode: data.countryCode,
       shippingZone: selectedOption.id,
-      // Legacy fallback zones aren't real 30406 events (pubkey '') — they get
-      // costs but no order `shipping` reference tag.
-      shippingRef: selectedOption.pubkey ? shippingOptionRef(selectedOption) : undefined,
+      shippingRef: shippingOptionRef(selectedOption),
       shippingCost: cost.amount,
       shippingCurrency: cost.currency,
       shippingTitle: selectedOption.title,
@@ -222,6 +152,15 @@ export function ShippingForm({
         <Label htmlFor="shippingZone">Shipping Method *</Label>
         {optionsLoading ? (
           <Skeleton className="h-10 w-full" data-testid="shipping-options-loading" />
+        ) : options.length === 0 ? (
+          <p
+            role="status"
+            className="text-sm text-muted-foreground"
+            data-testid="no-published-shipping"
+          >
+            No published postage options are available for these items. Please try again later or
+            contact the shop.
+          </p>
         ) : !countryCode ? (
           <p className="text-sm text-muted-foreground">Select your country first.</p>
         ) : availableOptions.length === 0 ? (
@@ -272,7 +211,7 @@ export function ShippingForm({
                 ? sameCurrency
                   ? formatPrice(subtotal + shippingCost.amount, currency)
                   : `${formatPrice(subtotal, currency)} + ${formatPrice(shippingCost.amount, shippingCost.currency)}`
-                : formatPrice(subtotal, currency)}
+                : '—'}
             </span>
           </div>
         </div>

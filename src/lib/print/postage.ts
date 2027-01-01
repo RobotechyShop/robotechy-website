@@ -1,6 +1,11 @@
 import type { NostrEvent } from '@nostrify/nostrify';
 import { formatPrice, parseShippingOptionEvent, type ShippingOptionData } from '@/lib/productUtils';
-import { filterShippingOptions, shippingCostFor } from '@/lib/shippingSelection';
+import {
+  productShippingRefs,
+  shippingOptionRef,
+  shipsToCountry,
+  shippingCostFor,
+} from '@/lib/shippingSelection';
 import type { estimate } from './estimate';
 
 export interface Postage {
@@ -8,21 +13,22 @@ export interface Postage {
   method?: ShippingOptionData;
 }
 
-export function postageOptions(events: NostrEvent[], country: string) {
+// A custom print has no listing of its own. Use the base rates referenced
+// by on-sale physical products, without their product-specific surcharges.
+export function postageOptions(events: NostrEvent[], country: string, listings: NostrEvent[]) {
   if (!country) return [];
-  const options = events.flatMap((event) => {
-    const price = event.tags.find(([name]) => name === 'price');
-    // Missing prices in older listings must not imply free delivery.
-    if (
-      !price?.[2]?.trim() ||
-      !/^\d+(\.\d+)?$/.test(price[1]) ||
-      !Number.isFinite(Number(price[1]))
-    )
-      return [];
+  const physicalRefs = new Set(
+    listings
+      .filter((product) => product.tags.find(([name]) => name === 'type')?.[2] === 'physical')
+      .flatMap(productShippingRefs)
+      .map(({ ref }) => ref)
+  );
+  return events.flatMap((event) => {
     const option = parseShippingOptionEvent(event);
-    return option ? [option] : [];
+    return option && physicalRefs.has(shippingOptionRef(option)) && shipsToCountry(option, country)
+      ? [option]
+      : [];
   });
-  return filterShippingOptions(options, country);
 }
 
 function postageCost(method: ShippingOptionData) {

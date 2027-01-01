@@ -23,19 +23,12 @@ const ShippingPolicy = () => {
             days.
           </p>
 
-          <h2 className="text-2xl font-semibold mt-8 mb-4">Shipping Zones</h2>
-          <p>We currently ship to the following regions:</p>
-          <ul className="list-disc pl-6 space-y-2">
-            <li>
-              <strong>United Kingdom</strong> - Free shipping
-            </li>
-            <li>
-              <strong>Europe</strong> - Shipping charges apply
-            </li>
-            <li>
-              <strong>Worldwide</strong> - Shipping charges apply
-            </li>
-          </ul>
+          <h2 className="text-2xl font-semibold mt-8 mb-4">Postage options</h2>
+          <p>
+            Choose your destination at checkout to see the postage methods and prices the shop
+            offers for your items. If no method is available, please{' '}
+            <MessageShopLink>contact us</MessageShopLink> before ordering.
+          </p>
 
           <h2 className="text-2xl font-semibold mt-8 mb-4">Processing Time</h2>
           <p>

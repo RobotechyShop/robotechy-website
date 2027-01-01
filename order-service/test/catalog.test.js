@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { loadCatalog } from '../lib/catalog.js';
 import { PRODUCT_KIND } from '../lib/pricing.js';
-import { merchantPk, ref, shippingOption } from './helpers/shop.js';
+import { listing, merchantPk, ref, shippingOption, UK } from './helpers/shop.js';
 
 const order = { items: [{ ref: ref('medallion') }] };
 
@@ -20,6 +20,14 @@ test('throws when shipping options arrive but the ordered listings do not', asyn
   await assert.rejects(
     loadCatalog(pool([], [shippingOption('ship-uk', ['5.00', 'GBP'])]), ['wss://r'], order, merchantPk),
     /no relay returned the ordered listings/
+  );
+});
+
+test('a missing postage feed leaves an order with a shipping reference retryable', async () => {
+  const products = [listing('medallion', ['60', 'GBP'])];
+  await assert.rejects(
+    loadCatalog(pool(products, []), ['wss://r'], { ...order, shippingRef: UK }, merchantPk),
+    /no verified shipping options/
   );
 });
 
