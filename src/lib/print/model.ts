@@ -71,6 +71,76 @@ function ascii(buffer: ArrayBuffer) {
   }
 }
 
+// Some exporters collapse faces when rounding vertices to STL precision.
+// Repeated corners contribute nothing. Three distinct collinear corners can
+// describe a seam where one long edge meets two shorter edges (e.g. 3DBenchy).
+function removeCollapsedFaces(points: Float32Array) {
+  const a = new Vector3(),
+    b = new Vector3(),
+    c = new Vector3();
+  const ab = new Vector3(),
+    ac = new Vector3();
+  const splits = new Map<string, Vector3>();
+  const key = (u: Vector3, v: Vector3) =>
+    u.x + ',' + u.y + ',' + u.z + ':' + v.x + ',' + v.y + ',' + v.z;
+  let end = 0;
+  for (let i = 0; i < points.length; i += 9) {
+    a.fromArray(points, i);
+    b.fromArray(points, i + 3);
+    c.fromArray(points, i + 6);
+    // Validate even discarded coordinates, before the first geometric operation.
+    const maxSquared = Math.max(a.lengthSq(), b.lengthSq(), c.lengthSq());
+    if (!Number.isFinite(maxSquared) || maxSquared > 1e12) throw new Error(invalid);
+    if (a.equals(b) || b.equals(c) || c.equals(a)) continue;
+    if (ab.subVectors(b, a).cross(ac.subVectors(c, a)).lengthSq() === 0) {
+      // The neighbouring triangle traverses the longest edge in reverse.
+      const x = a.distanceToSquared(b),
+        y = b.distanceToSquared(c),
+        z = c.distanceToSquared(a);
+      if (x > y && x > z) splits.set(key(b, a), c.clone());
+      else if (y > z) splits.set(key(c, b), a.clone());
+      else splits.set(key(a, c), b.clone());
+      continue;
+    }
+    if (i !== end) points.copyWithin(end, i, i + 9);
+    end += 9;
+  }
+  // Never subdivide an already paired edge. Its opposite direction
+  // would leave the adjacent triangle unchanged and introduce a new gap.
+  for (let i = 0; i < end && splits.size; i += 9) {
+    a.fromArray(points, i);
+    b.fromArray(points, i + 3);
+    c.fromArray(points, i + 6);
+    splits.delete(key(b, a));
+    splits.delete(key(c, b));
+    splits.delete(key(a, c));
+  }
+  // Split only at existing vertices, without welding near neighbours or
+  // filling holes. Each split consumes one discarded face's storage. Revisit
+  // both halves for nested seams, then validate the entire resulting mesh.
+  for (let i = 0; i < end && splits.size;) {
+    let split = false;
+    for (let j = 0; j < 9; j += 3) {
+      a.fromArray(points, i + j);
+      b.fromArray(points, i + ((j + 3) % 9));
+      const edge = key(a, b);
+      const mid = splits.get(edge);
+      if (!mid) continue;
+      splits.delete(edge);
+      c.fromArray(points, i + ((j + 6) % 9));
+      mid.toArray(points, i + ((j + 3) % 9));
+      mid.toArray(points, end);
+      b.toArray(points, end + 3);
+      c.toArray(points, end + 6);
+      end += 9;
+      split = true;
+      break;
+    }
+    if (!split) i += 9;
+  }
+  return end === points.length ? points : points.slice(0, end);
+}
+
 export function parseSTL(buffer: ArrayBuffer): Model {
   if (buffer.byteLength < 84 || buffer.byteLength > MAX_BYTES) throw new Error(invalid);
   const view = new DataView(buffer);
@@ -78,8 +148,13 @@ export function parseSTL(buffer: ArrayBuffer): Model {
   const isBinary = 84 + faces * 50 === buffer.byteLength;
   if (isBinary && faces > MAX_FACES)
     throw new Error('Simplify the model to 300,000 triangles or fewer.');
-  const positions = isBinary ? binary(view, faces) : ascii(buffer);
-  if (positions.length < 36) throw new Error(invalid);
+  const points = isBinary ? binary(view, faces) : ascii(buffer);
+  if (points.length < 36) throw new Error(invalid);
+  const positions = removeCollapsedFaces(points);
+  if (positions.length < 36)
+    throw new Error(
+      'Too few faces remain after removing zero-area triangles. Repair the mesh and export it again.'
+    );
 
   const min = new Vector3(Infinity, Infinity, Infinity);
   const max = new Vector3(-Infinity, -Infinity, -Infinity);
@@ -87,7 +162,6 @@ export function parseSTL(buffer: ArrayBuffer): Model {
   const edges = new Map<number, number>();
   // Require each edge twice in opposite directions so the volume is meaningful.
   function vertex(v: Vector3) {
-    if (!Number.isFinite(v.lengthSq()) || v.lengthSq() > 1e12) throw new Error(invalid);
     min.min(v);
     max.max(v);
     const key = v.x + ',' + v.y + ',' + v.z;
