@@ -32,7 +32,8 @@ export function validRumor(event: NostrEvent) {
 export async function readGiftWrap(
   event: NostrEvent,
   user: { pubkey: string; signer: NostrSigner } | undefined,
-  reportError: (error: Error) => void
+  reportError: (error: Error) => void,
+  retry?: (id: string) => void
 ): Promise<NIP17ProcessingResult> {
   const ignore = () => ({
     processedMessage: { ...event, content: '', decryptedContent: '', ignored: true },
@@ -41,7 +42,9 @@ export async function readGiftWrap(
   });
   // Project records must never enter the chat cache or prompt for inbox decryption.
   if (event.tags.some(([k, v]) => k === 'k' && v === '30078')) return ignore();
-  if (!user?.signer?.nip44) {
+  const cipher = user?.signer?.nip44;
+  if (!user || !cipher) {
+    retry?.(event.id);
     return {
       processedMessage: {
         ...event,
@@ -54,9 +57,19 @@ export async function readGiftWrap(
     };
   }
 
+  // A remote signer can be unavailable at either layer. Only signer
+  // failures need retrying. An invalid decoded payload stays invalid.
+  const decrypt = async (key: string, content: string) => {
+    try {
+      return await cipher.decrypt(key, content);
+    } catch (error) {
+      retry?.(event.id);
+      throw error;
+    }
+  };
   try {
     // Decrypt using the ephemeral sender's pubkey (event.pubkey)
-    const sealContent = await user.signer.nip44.decrypt(event.pubkey, event.content);
+    const sealContent = await decrypt(event.pubkey, event.content);
     const sealEvent = JSON.parse(sealContent) as NostrEvent;
 
     if (sealEvent.kind !== 13) {
@@ -76,7 +89,7 @@ export async function readGiftWrap(
     // legacy unsigned seals via NIP-44 sender binding and inner pubkey checks.
     if (sealEvent.pubkey !== user.pubkey && !shopConversation(user.pubkey, sealEvent.pubkey))
       return ignore();
-    const messageContent = await user.signer.nip44.decrypt(sealEvent.pubkey, sealEvent.content);
+    const messageContent = await decrypt(sealEvent.pubkey, sealEvent.content);
     const messageEvent = JSON.parse(messageContent) as NostrEvent;
     if (!validRumor(messageEvent)) throw new Error('Invalid message format');
 

@@ -24,8 +24,8 @@ import {
   PROTOCOL_MODE,
   type ProtocolMode,
 } from '@/lib/dmConstants';
-import { NSecSigner, type NostrEvent } from '@nostrify/nostrify';
-import { generateSecretKey, getEventHash } from 'nostr-tools';
+import type { NostrEvent } from '@nostrify/nostrify';
+import { sendGiftWrap } from '@/lib/sendGiftWrap';
 import type { MessageProtocol } from '@/lib/dmConstants';
 import { MESSAGE_PROTOCOL } from '@/lib/dmConstants';
 import { DMContext, DMContextType, FileAttachment } from '@/contexts/DMContext';
@@ -325,15 +325,6 @@ export function DMProvider({ children, config }: DMProviderProps) {
       // Step 1: Create the inner Kind 14 Private Direct Message
       const now = Math.floor(Date.now() / 1000);
 
-      // Generate randomized timestamps for gift wraps (NIP-59 metadata privacy)
-      // Randomize within ±2 days in the PAST only (relays reject future timestamps > +30min)
-      const randomizeTimestamp = (baseTime: number) => {
-        const twoDaysInSeconds = 2 * 24 * 60 * 60;
-        // Random offset between -2 days and 0 (never future)
-        const randomOffset = -Math.floor(Math.random() * twoDaysInSeconds);
-        return baseTime + randomOffset;
-      };
-
       // Prepare content with file URLs
       const messageContent = prepareMessageContent(content, attachments);
 
@@ -358,102 +349,7 @@ export function DMProvider({ children, config }: DMProviderProps) {
         content: messageContent,
       };
 
-      const privateMessage = { ...rumor, id: getEventHash(rumor) };
-      // Step 2: Create TWO Kind 13 Seal events (one for recipient, one for myself)
-      const recipientSeal: Omit<NostrEvent, 'id' | 'sig'> = {
-        kind: 13,
-        pubkey: user.pubkey,
-        created_at: now,
-        tags: [],
-        content: await user.signer.nip44.encrypt(recipientPubkey, JSON.stringify(privateMessage)),
-      };
-
-      const senderSeal: Omit<NostrEvent, 'id' | 'sig'> = {
-        kind: 13,
-        pubkey: user.pubkey,
-        created_at: now,
-        tags: [],
-        content: await user.signer.nip44.encrypt(user.pubkey, JSON.stringify(privateMessage)),
-      };
-
-      // Step 3: Create TWO Kind 1059 Gift Wrap events
-      // Per NIP-17/NIP-59: Gift wraps MUST be signed with random, ephemeral keys
-      // to hide the sender's identity and provide - some - metadata privacy
-
-      // Generate random secret keys for each gift wrap
-      const recipientRandomKey = generateSecretKey();
-      const senderRandomKey = generateSecretKey();
-
-      // Create signers with the random keys
-      const recipientRandomSigner = new NSecSigner(recipientRandomKey);
-      const senderRandomSigner = new NSecSigner(senderRandomKey);
-
-      // Encrypt the seals using the RANDOM signers (so recipient can decrypt with the random pubkey)
-      // The recipient will decrypt using the gift wrap's pubkey (the random ephemeral key)
-      const recipientGiftWrapContent = await recipientRandomSigner.nip44!.encrypt(
-        recipientPubkey,
-        JSON.stringify(
-          await user.signer.signEvent({ ...recipientSeal, created_at: randomizeTimestamp(now) })
-        )
-      );
-      const senderGiftWrapContent = await senderRandomSigner.nip44!.encrypt(
-        user.pubkey,
-        JSON.stringify(
-          await user.signer.signEvent({ ...senderSeal, created_at: randomizeTimestamp(now) })
-        )
-      );
-
-      // Sign both gift wraps with random keys and randomized timestamps
-      // Random keys hide the sender's identity; encryption to recipient allows decryption
-      const [recipientGiftWrap, senderGiftWrap] = await Promise.all([
-        recipientRandomSigner.signEvent({
-          kind: 1059,
-          created_at: randomizeTimestamp(now), // Randomized to hide real send time
-          tags: [['p', recipientPubkey]],
-          content: recipientGiftWrapContent,
-        }),
-        senderRandomSigner.signEvent({
-          kind: 1059,
-          created_at: randomizeTimestamp(now), // Randomized to hide real send time
-          tags: [['p', user.pubkey]],
-          content: senderGiftWrapContent,
-        }),
-      ]);
-
-      // Confirm the recipient first. A local copy cannot prove delivery.
-      const lists = await nostr.query(
-        [{ kinds: [10050], authors: [recipientPubkey, user.pubkey] }],
-        {
-          relays: [...SHOP_RELAYS],
-          signal: AbortSignal.timeout(SHOP_QUERY_TIMEOUT_MS),
-        }
-      );
-      await nostr.event(recipientGiftWrap, {
-        relays: inboxRelays(lists, recipientPubkey),
-        signal: AbortSignal.timeout(15000),
-      });
-      try {
-        await nostr.event(senderGiftWrap, {
-          relays: inboxRelays(lists, user.pubkey),
-          signal: AbortSignal.timeout(15000),
-        });
-      } catch {
-        toast({
-          title: 'Message sent, but your copy could not be saved',
-          description:
-            'It may disappear from your history after you reload. Avoid sending it twice.',
-        });
-      }
-
-      return recipientGiftWrap;
-    },
-    onError: (error) => {
-      console.error('[DM] Failed to send NIP-17 message');
-      toast({
-        title: 'Failed to send message',
-        description: error.message,
-        variant: 'destructive',
-      });
+      return sendGiftWrap(nostr, user.signer, recipientPubkey, rumor, toast);
     },
   });
 
@@ -795,7 +691,8 @@ export function DMProvider({ children, config }: DMProviderProps) {
   );
 
   const processNIP17GiftWrap = useCallback(
-    (event: NostrEvent) => readGiftWrap(event, user, nip17ErrorLogger),
+    (event: NostrEvent, retry?: (id: string) => void) =>
+      readGiftWrap(event, user, nip17ErrorLogger, retry),
     [user]
   );
 
@@ -881,10 +778,11 @@ export function DMProvider({ children, config }: DMProviderProps) {
           for (const giftWrap of messages) {
             try {
               const { processedMessage, conversationPartner, sealEvent } =
-                await processNIP17GiftWrap(giftWrap);
+                await processNIP17GiftWrap(giftWrap, history.retry);
 
               // Skip decryption errors and silently-ignored non-DM gift wraps
               if (processedMessage.error || processedMessage.ignored) {
+                if (processedMessage.ignored && isCurrent()) cachedWraps.current.add(giftWrap.id);
                 continue;
               }
 
@@ -914,8 +812,9 @@ export function DMProvider({ children, config }: DMProviderProps) {
 
               newState.get(conversationPartner)!.messages.push(messageWithAnimation);
               newState.get(conversationPartner)!.hasNIP17 = true;
-            } catch (error) {
-              console.error('[DM] Error processing gift wrap from relay:', error);
+            } catch {
+              history.retry(giftWrap.id);
+              console.error('[DM] Error processing gift wrap from relay');
             }
           }
 
@@ -981,15 +880,12 @@ export function DMProvider({ children, config }: DMProviderProps) {
 
         // Silently skip non-DM gift wraps (reactions etc.) — not a failure.
         if (processedMessage.ignored) {
+          if (isCurrent()) cachedWraps.current.add(event.id);
           return;
         }
 
         // Check if decryption failed
         if (processedMessage.error) {
-          console.error('[DM] NIP-17 message decryption failed:', {
-            giftWrapId: event.id,
-            error: processedMessage.error,
-          });
           nip17ErrorLogger(new Error(processedMessage.error));
           return;
         }

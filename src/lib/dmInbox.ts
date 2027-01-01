@@ -44,6 +44,7 @@ export async function inboxHistory(
   known: ReadonlySet<string> = new Set()
 ) {
   const events = new Map<string, NostrEvent>();
+  const sources = new Map<string, Set<string>>();
   const now = Math.floor(Date.now() / 1000);
   const checkpoints = { ...previous };
   let complete = true;
@@ -90,9 +91,14 @@ export async function inboxHistory(
             if (batch.length > limit) break;
           }
           if (!isCurrent()) return;
-          for (const event of batch)
-            if (!known.has(event.id) && !event.tags?.some(([k, v]) => k === 'k' && v === '30078'))
-              events.set(event.id, event);
+          for (const event of batch) {
+            if (known.has(event.id) || event.tags?.some(([k, v]) => k === 'k' && v === '30078'))
+              continue;
+            events.set(event.id, event);
+            const origins = sources.get(event.id) ?? new Set<string>();
+            origins.add(relay);
+            sources.set(event.id, origins);
+          }
           progress(Math.min(events.size, limits.total));
           if (recent) {
             if (!ended || batch.length === limit) complete = false;
@@ -132,10 +138,23 @@ export async function inboxHistory(
       complete = false;
     })
   );
-  if (events.size > limits.total || !relays.length) complete = false;
+  const sorted = [...events.values()].sort((a, b) => b.created_at - a.created_at);
+  // Preserve the previous cursor on every relay that supplied a wrap we
+  // could not read. Healthy relays can still make progress independently.
+  const retry = (id: string) => {
+    complete = false;
+    for (const relay of sources.get(id) ?? []) {
+      if (previous[relay]) checkpoints[relay] = previous[relay];
+      else delete checkpoints[relay];
+    }
+  };
+  for (const event of sorted.slice(limits.total)) retry(event.id);
   return {
-    complete,
-    checkpoints: events.size > limits.total ? previous : checkpoints,
-    events: [...events.values()].sort((a, b) => b.created_at - a.created_at).slice(0, limits.total),
+    get complete() {
+      return complete && relays.length > 0;
+    },
+    checkpoints,
+    events: sorted.slice(0, limits.total),
+    retry,
   };
 }

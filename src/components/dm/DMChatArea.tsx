@@ -385,7 +385,20 @@ export const DMChatArea = ({
   const { toast } = useToast();
 
   const { mutateAsync: upload } = useUploadFile({ ephemeral: true });
-  const [image, setImage] = useState<File>();
+  const [messageText, setMessageText] = useState('');
+  // Keep the uploaded ciphertext reference only for retries of this draft.
+  const [draft, setDraft] = useState<{
+    file: File;
+    sender: string;
+    recipient: string;
+    uploaded?: Awaited<ReturnType<typeof uploadChatImage>>;
+  }>();
+  const image =
+    draft && draft.sender === user?.pubkey && draft.recipient === pubkey ? draft.file : undefined;
+  useEffect(() => {
+    setDraft(undefined);
+    setMessageText('');
+  }, [pubkey, user?.pubkey]);
   const imageInput = useRef<HTMLInputElement>(null);
   const [imageURL, setImageURL] = useState('');
   useEffect(() => {
@@ -397,7 +410,6 @@ export const DMChatArea = ({
     setImageURL(url);
     return () => URL.revokeObjectURL(url);
   }, [image]);
-  const [messageText, setMessageText] = useState('');
   const [isSending, setIsSending] = useState(false);
   const [isLoadingMore, setIsLoadingMore] = useState(false);
 
@@ -443,9 +455,11 @@ export const DMChatArea = ({
 
     setIsSending(true);
     try {
-      if (image) {
+      if (image && draft) {
         if (!user.signer.nip44) throw Error('NIP-44 signer required');
-        const attachment = await uploadChatImage(image, upload);
+        const attachment = draft.uploaded ?? (await uploadChatImage(image, upload));
+        if (!draft.uploaded)
+          setDraft((current) => (current === draft ? { ...draft, uploaded: attachment } : current));
         const caption = messageText.trim();
         await sendMessage({
           recipientPubkey: pubkey,
@@ -454,7 +468,7 @@ export const DMChatArea = ({
           content: attachment.content,
           rumorTags: [...attachment.tags, ...(caption ? [['alt', caption]] : [])],
         });
-        setImage(undefined);
+        setDraft(undefined);
       } else
         await sendMessage({
           recipientPubkey: pubkey,
@@ -474,7 +488,18 @@ export const DMChatArea = ({
     } finally {
       setIsSending(false);
     }
-  }, [messageText, pubkey, user, sendMessage, selectedProtocol, toast, image, upload, isSending]);
+  }, [
+    messageText,
+    pubkey,
+    user,
+    sendMessage,
+    selectedProtocol,
+    toast,
+    draft,
+    image,
+    upload,
+    isSending,
+  ]);
 
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -601,7 +626,8 @@ export const DMChatArea = ({
                 toast({ title: 'Choose a JPEG or PNG up to 10 MB', variant: 'destructive' });
                 return;
               }
-              setImage(file);
+              if (!user || !pubkey) return;
+              setDraft({ file, sender: user.pubkey, recipient: pubkey });
               setSelectedProtocol(MESSAGE_PROTOCOL.NIP17);
             }}
           />
@@ -619,7 +645,7 @@ export const DMChatArea = ({
                 className="underline ml-auto"
                 type="button"
                 disabled={isSending}
-                onClick={() => setImage(undefined)}
+                onClick={() => setDraft(undefined)}
               >
                 Remove image
               </button>
