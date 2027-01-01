@@ -19,9 +19,8 @@ interface ShopQueryOptions<T> {
   enabled?: boolean;
   staleTime?: number;
   timeoutMs?: number;
+  deletionAuthor?: string;
 }
-
-const deletionsFilter: NostrFilter = { kinds: [5], authors: [MERCHANT_PUBKEY], limit: 200 };
 
 /** The verified catalog snapshot, fetched once and shared by every shop query. */
 export function useCatalogSnapshot() {
@@ -51,6 +50,7 @@ export function useShopQuery<T>({
   enabled = true,
   staleTime,
   timeoutMs = SHOP_QUERY_TIMEOUT_MS,
+  deletionAuthor = MERCHANT_PUBKEY,
 }: ShopQueryOptions<T>) {
   const { nostr } = useNostr();
   const snapshot = useCatalogSnapshot();
@@ -59,6 +59,7 @@ export function useShopQuery<T>({
     queryKey,
     queryFn: async (c) => {
       const signal = AbortSignal.any([c.signal, AbortSignal.timeout(timeoutMs)]);
+      const deletionsFilter: NostrFilter = { kinds: [5], authors: [deletionAuthor], limit: 200 };
       const [results, snap] = await Promise.all([
         // The shop's deletions ride along so the merge below can't resurrect a
         // product the owner deleted after the snapshot was loaded.

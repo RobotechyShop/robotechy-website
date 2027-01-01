@@ -1,5 +1,8 @@
-import { describe, expect, it } from 'vitest';
-import { postageOptions, postageLabel } from './postage';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { decodeMerchantPubkey, MERCHANT_PUBKEY, PRODUCTION_MERCHANT_NPUB } from '@/lib/merchant';
+import { nip19 } from 'nostr-tools';
+import { printOwner } from './owner';
+import { printPostageAuthor, postageOptions, postageLabel } from './postage';
 
 const event = (kind: number, tags: string[][]) => ({
   kind,
@@ -19,29 +22,33 @@ const rate = (id: string, amount: string, country: string) =>
     ['service', 'standard'],
   ]);
 const methods = [rate('local', '5', 'GB'), rate('overseas', '15', 'IE'), rate('online', '0', 'GB')];
-const physical = event(30402, [
-  ['type', 'simple', 'physical'],
-  ['shipping_option', '30406:shop:local', '2'],
-  ['shipping_option', '30406:shop:overseas'],
-]);
-const digital = event(30402, [
-  ['type', 'simple', 'digital'],
-  ['shipping_option', '30406:shop:online'],
-]);
 
-describe('physical print estimates', () => {
-  it('uses only the destination’s physical rates, excluding unrelated listing surcharges', () => {
-    const rates = (country: string) =>
-      postageOptions(methods, country, [digital, physical]).map(postageLabel);
-    expect(rates('GB')).toEqual(['local · £5.00']);
-    expect(rates('IE')).toEqual(['overseas · £15.00']);
-    expect(rates('DE')).toEqual([]);
+afterEach(() => vi.unstubAllEnvs());
+
+describe('custom print postage', () => {
+  it('shows all published methods without requiring a destination or product', () => {
+    expect(postageOptions(methods).map(postageLabel)).toEqual([
+      'local · £5.00',
+      'overseas · £15.00',
+      'online · £0.00',
+    ]);
   });
 
-  it('leaves postage for confirmation if physical products or their rates are unavailable', () => {
-    expect(postageOptions(methods, 'GB', [])).toEqual([]);
-    expect(postageOptions(methods, 'GB', [digital])).toEqual([]);
-    expect(postageOptions([], 'GB', [physical])).toEqual([]);
-    expect(postageOptions([rate('local', '0', 'GB')], 'GB', [physical])).toHaveLength(1);
+  it('never invents an alternative when rates are unavailable or malformed', () => {
+    expect(postageOptions([])).toEqual([]);
+    expect(postageOptions([rate('invalid', 'oops', 'GB'), { ...methods[0], kind: 30017 }])).toEqual(
+      []
+    );
+  });
+
+  it('previews live public postage only when enabled and keeps the test recipient', () => {
+    const testShop = 'ab'.repeat(32);
+    vi.stubEnv('VITE_MERCHANT_NPUB', nip19.npubEncode(testShop));
+    vi.stubEnv('VITE_TEST_MODE', 'true');
+    vi.stubEnv('VITE_PREVIEW_SHOP_POSTAGE', 'false');
+    expect(printPostageAuthor()).toBe(MERCHANT_PUBKEY);
+    vi.stubEnv('VITE_PREVIEW_SHOP_POSTAGE', 'true');
+    expect(printPostageAuthor()).toBe(decodeMerchantPubkey(PRODUCTION_MERCHANT_NPUB));
+    expect(printOwner()).toBe(testShop);
   });
 });

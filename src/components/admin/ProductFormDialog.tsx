@@ -216,7 +216,7 @@ export function ProductFormDialog({ open, onOpenChange, event }: ProductFormDial
       form.medium === 'physical' &&
       freeMethods.length &&
       !window.confirm(
-        'Confirm free postage for this physical item and custom print estimates using ' +
+        'Confirm free postage for this physical item using ' +
           freeMethods.map((method) => method.label).join(', ') +
           '?'
       )

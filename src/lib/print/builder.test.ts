@@ -80,6 +80,27 @@ describe('print builder', () => {
     expect(nip59.unwrapEvent(envelopes[1], isaac.key).pubkey).toBe(sender);
     expect(upload).toHaveBeenCalledTimes(1);
   });
+  it('includes the selected method and estimate in the encrypted quote without an address', async () => {
+    const method = {
+      id: 'parcel',
+      title: 'Parcel service',
+      pubkey: isaac.pubkey,
+      price: { amount: '5.00', currency: 'GBP' },
+      countries: ['GB'],
+      regions: [],
+    };
+    const send = await prepareRequest(
+      pool,
+      { ...project, email: 'guest@example.com', postage: { method } },
+      upload
+    );
+    await send();
+    expect(JSON.stringify(envelopes)).not.toContain(method.title);
+    const summary = nip59.unwrapEvent(envelopes[0], isaac.key);
+    expect(summary.content).toContain('Postage · Parcel service · £5.00');
+    expect(summary.content).toContain('Estimated total with postage · £');
+    expect(summary.content).not.toContain('United Kingdom');
+  });
   it('refuses incomplete or altered files and unapproved download origins', async () => {
     await (
       await prepareRequest(pool, { ...project, email: '', user: alice }, upload)

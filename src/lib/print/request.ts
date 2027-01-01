@@ -3,7 +3,7 @@ import { generateSecretKey, getEventHash, nip59, verifyEvent } from 'nostr-tools
 import { z } from 'zod';
 import { SHOP_QUERY_TIMEOUT_MS, SHOP_RELAYS } from '@/lib/shopRelays';
 import { inboxRelays } from '@/lib/dmInbox';
-import { countryName } from '@/lib/countries';
+
 import { deliveredTotal, postageLabel, type Postage } from './postage';
 import { printOwner } from './owner';
 
@@ -35,13 +35,7 @@ export async function prepareRequest(
     'Filament · ' + filamentName(filament),
   ];
   if (user && email.trim()) lines.push('Backup email · ' + guestEmail.parse(email));
-  if (postage?.country)
-    lines.push(
-      'Postage · ' +
-        countryName(postage.country) +
-        ' · ' +
-        (postage.method ? postageLabel(postage.method) : 'Please confirm cost')
-    );
+  if (postage?.method) lines.push('Postage · ' + postageLabel(postage.method));
   if (model) {
     const quote = estimate(model, filament.material, infill);
     if (!quote.fits) throw new Error('Model exceeds build volume');
