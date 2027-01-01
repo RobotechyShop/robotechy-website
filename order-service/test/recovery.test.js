@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync, readFileSync, writeFileSync, statSync, chmodSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { InboxBatch } from '../lib/nostr.js';
+import { InboxBatch, NostrClient } from '../lib/nostr.js';
 import { SignerTimeout } from '../lib/shopSigner.js';
 import { ProcessedStore } from '../lib/processedStore.js';
 import {
@@ -308,4 +308,94 @@ test('a late provider settlement replaces an undelivered cancellation across res
   );
   assert.ok(restore().getInvoice('id').paidAt);
   assert.equal(restore().actions.size, 0);
+});
+
+test('quiet inbox cannot replay a cancellation after the dedup window', async (t) => {
+  const { file } = fixture(t);
+  const day = 86400;
+  const start = 1800000000;
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: start * 1000 });
+  const store = new ProcessedStore(file, 2 * day);
+  const client = new NostrClient({}, []);
+  const old = { id: 'old-wrap', created_at: start - day / 5 };
+  const recent = { id: 'new-wrap', created_at: start + 1.5 * day };
+  const cursors = [];
+  const processed = [];
+  client.pool.querySync = async (_, filter) => {
+    cursors.push(filter.since);
+    // Include a stale wrap even if the relay ignores the query floor.
+    return cursors.length === 1 ? [old] : [old, recent];
+  };
+  const stop = client.subscribe(
+    { since: start - 2 * day },
+    async (event) => {
+      processed.push(event.id);
+      if (event.id === old.id) {
+        store.addOrder('cancelled', buyer);
+        store.markCancelled('cancelled', buyer);
+        store.finishStatus('cancelled', 'cancelled');
+      }
+    },
+    5000,
+    2 * day,
+    store
+  );
+  await new Promise(setImmediate);
+  t.mock.timers.setTime((start + 2.5 * day) * 1000);
+  store.prune();
+  assert.equal(store.hasOrder('cancelled'), false);
+  assert.equal(store.wraps.has(old.id), false);
+  t.mock.timers.tick(1);
+  await new Promise(setImmediate);
+  await stop();
+  assert.equal(cursors[1], start + day / 2);
+  assert.deepEqual(processed, [old.id, recent.id]);
+});
+
+test('invalid buyer keys cannot reserve orders or poison a restart', async (t) => {
+  const { client, store, restore, calls } = fixture(t);
+  store.addOrder('good', buyer);
+  const invalid = 'A'.repeat(64);
+  let priced = false;
+  await handleOrder(orderRumor({ buyerPubkey: invalid, orderId: 'bad', amount: 81250 }), client, {
+    store,
+    loadCatalog: async () => {
+      priced = true;
+      return shopCatalog();
+    },
+  });
+  assert.equal(priced, false);
+  assert.deepEqual(calls, []);
+  for (const key of [invalid, '', null, [buyer]]) {
+    assert.throws(() => store.addOrder('bad', key), /Invalid buyer/);
+    assert.throws(() => store.markCancelled('bad', key), /Invalid buyer/);
+  }
+  assert.equal(store.hasOrder('bad'), false);
+  const restarted = restore();
+  assert.equal(restarted.hasOrder('good'), true);
+  assert.equal(restarted.hasOrder('bad'), false);
+});
+
+test('invoice retries reuse the original message timestamps across restarts', async (t) => {
+  const { store, restore } = fixture(t);
+  const start = 1800000000;
+  let now = start;
+  t.mock.method(Date, 'now', () => now * 1000);
+  store.addInvoice('id', { ...invoice, deliveryPending: true });
+  const messages = [];
+  const client = {
+    async sendGiftWrap(_, message) {
+      messages.push(message);
+      if (messages.length === 1) throw Error('missing ACK');
+    },
+  };
+  await retryDeliveries(client, restore());
+  now += 100;
+  await retryDeliveries(client, restore());
+  assert.deepEqual(
+    messages.map((m) => m.kind),
+    [16, 16, 14]
+  );
+  assert.deepEqual(messages[0], messages[1]);
+  assert.ok(messages.every((m) => m.created_at === start));
 });

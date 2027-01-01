@@ -170,6 +170,9 @@ keeps the repo, the tag history and the footer version honest.
   checks fail. Once the candidate has processed any order or payment, do
   not roll back to a stale snapshot. Stop the worker, preserve the latest
   records and reconcile invoices and pending deliveries before resuming.
+  After reconciliation, once rollback no longer depends on the original
+  volume, securely remove obsolete copies and expired backups, including
+  legacy snapshots containing contact fields. Verify deletion on the backup host.
   The container CI exercise uses only synthetic data and no network.
 * Volume: mount a named volume at `/app/order-service/data` — it holds the
   order-service dedup store (`.processed.json`), which must survive container

@@ -50,6 +50,10 @@ const invoiceFields = [
   'receiptVerified',
   'expiryNotified',
 ];
+export function validBuyer(value) {
+  return typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+}
+
 const actionFields = ['buyerPubkey', 'state', 'statusSent'];
 
 function selectFields(record, fields) {
@@ -73,8 +77,7 @@ function validInvoiceEntries(source) {
         /^[0-9a-f]{64}$/.test(r.paymentHash) &&
         Number.isSafeInteger(r.amountSats) &&
         r.amountSats > 0 &&
-        typeof r.buyerPubkey === 'string' &&
-        /^[a-f0-9]{64}$/.test(r.buyerPubkey) &&
+        validBuyer(r.buyerPubkey) &&
         [
           'deliveryExpired',
           'deliveryPending',
@@ -157,7 +160,7 @@ export class ProcessedStore {
         if (
           !object(a) ||
           !['received', 'cancelled', 'confirmed', 'expired', 'interrupted'].includes(a.state) ||
-          !/^[a-f0-9]{64}$/.test(a.buyerPubkey) ||
+          !validBuyer(a.buyerPubkey) ||
           (a.statusSent !== undefined && typeof a.statusSent !== 'boolean')
         )
           throw Error();
@@ -268,6 +271,7 @@ export class ProcessedStore {
     return this.orders.has(id) || this.actions.has(id);
   }
   addOrder(id, buyerPubkey) {
+    if (buyerPubkey !== undefined && !validBuyer(buyerPubkey)) throw Error('Invalid buyer');
     this.commit(() => {
       this.orders.set(id, Math.floor(Date.now() / 1000));
       if (buyerPubkey) this.actions.set(id, { buyerPubkey, state: 'received' });
@@ -331,6 +335,7 @@ export class ProcessedStore {
     });
   }
   markCancelled(id, buyerPubkey) {
+    if (!validBuyer(buyerPubkey)) throw Error('Invalid buyer');
     if (this.invoices.has(id)) throw Error('Cannot reject an invoiced order');
     this.commit(() => this.actions.set(id, { buyerPubkey, state: 'cancelled' }));
   }

@@ -230,13 +230,20 @@ export class NostrClient {
     let since = filter.since || Math.floor(Date.now() / 1000);
     const poll = async () => {
       try {
+        // Dedup entries age out even if the inbox is quiet. Never re-open
+        // older wraps after their order or cancellation record has expired.
+        if (sinceLookbackSeconds > 0)
+          since = Math.max(since, Math.floor(Date.now() / 1000) - sinceLookbackSeconds);
         const events = await this.pool.querySync(
           this.relays,
           { ...filter, since },
           { maxWait: 8000 }
         );
         if (!running) return;
-        await batch.run(events, onEvent, () => running);
+        const eligible = sinceLookbackSeconds > 0
+          ? events.filter((e) => Number.isSafeInteger(e.created_at) && e.created_at >= since)
+          : events;
+        await batch.run(eligible, onEvent, () => running);
         const now = Math.floor(Date.now() / 1000);
         for (const event of events) {
           if (Number.isSafeInteger(event.created_at))

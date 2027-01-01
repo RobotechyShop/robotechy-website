@@ -33,7 +33,7 @@ import { config } from './lib/config.js';
 import { isIgnorableRelayError } from './lib/relayErrors.js';
 import { loadShopSigner, deadline } from './lib/shopSigner.js';
 import { NostrClient } from './lib/nostr.js';
-import { ProcessedStore } from './lib/processedStore.js';
+import { ProcessedStore, validBuyer } from './lib/processedStore.js';
 import { generateInvoice } from './lib/lightning.js';
 import { startHealthMonitor } from './lib/lightningHealth.js';
 import { writePaymentsStatus } from './lib/paymentsStatus.js';
@@ -332,7 +332,7 @@ async function priceWithRetry(
  */
 export async function handleOrder(event, nostrClient, deps) {
   const order = parseOrderEvent(event);
-  if (order) return processOrder(order, nostrClient, deps);
+  if (order && validBuyer(order.buyerPubkey)) return processOrder(order, nostrClient, deps);
 }
 
 async function processOrder(
@@ -437,11 +437,7 @@ async function processOrder(
     return;
   }
 
-  await deliverInvoice(nostrClient, store, order.orderId, {
-    buyerPubkey: order.buyerPubkey,
-    amountSats: amount,
-    invoice,
-  });
+  await deliverInvoice(nostrClient, store, order.orderId, store.getInvoice(order.orderId));
 }
 
 // Persist the pending flag with the invoice before contacting the signer.
@@ -463,6 +459,8 @@ async function deliverInvoice(nostrClient, store, orderId, record) {
       amount,
       invoice
     );
+    // Preserve the inner message IDs through missed ACKs and restarts.
+    paymentRequestRumor.created_at = record.createdAt;
     paymentRequestRumor.content = formatInvoiceNote(order.orderId, amount);
 
     console.log(`[Order] Sending gift-wrapped payment request to buyer...`);
@@ -478,6 +476,7 @@ async function deliverInvoice(nostrClient, store, orderId, record) {
     // tag as the kind-16 event so rich clients can correlate/dedupe the two. This
     // is safe re #7: one BOLT11 settles once; a second pay attempt simply fails.
     const invoiceChatRumor = {
+      created_at: record.createdAt,
       kind: 14,
       content: formatInvoiceChatNote(order.orderId, amount, invoice),
       tags: [
