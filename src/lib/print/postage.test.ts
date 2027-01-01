@@ -23,22 +23,55 @@ const rate = (id: string, amount: string, country: string) =>
   ]);
 const methods = [rate('local', '5', 'GB'), rate('overseas', '15', 'IE'), rate('online', '0', 'GB')];
 
+const product = (format: string, refs: string[], visibility = 'on-sale') =>
+  event(30402, [
+    ['d', 'product'],
+    ['title', 'Example'],
+    ['price', '10', 'GBP'],
+    ['type', 'simple', format],
+    ['visibility', visibility],
+    ...refs.map((id) => ['shipping_option', '30406:shop:' + id, '2.00']),
+  ]);
+const physical = product('physical', ['local', 'overseas']);
+const digital = product('digital', ['online']);
+
 afterEach(() => vi.unstubAllEnvs());
 
 describe('custom print postage', () => {
-  it('shows all published methods without requiring a destination or product', () => {
-    expect(postageOptions(methods).map(postageLabel)).toEqual([
+  it('shows only physical delivery base rates without requiring a country', () => {
+    expect(postageOptions([...methods, digital, physical], 'shop').map(postageLabel)).toEqual([
       'local · £5.00',
       'overseas · £15.00',
-      'online · £0.00',
     ]);
   });
 
-  it('never invents an alternative when rates are unavailable or malformed', () => {
-    expect(postageOptions([])).toEqual([]);
-    expect(postageOptions([rate('invalid', 'oops', 'GB'), { ...methods[0], kind: 30017 }])).toEqual(
-      []
-    );
+  it('keeps free physical delivery, but excludes paid digital delivery', () => {
+    const pickup = rate('collect', '0', 'GB');
+    const online = rate('online', '3', 'GB');
+    const catalog = [online, pickup, digital, product('physical', ['collect'])];
+    expect(postageOptions(catalog, 'shop').map(postageLabel)).toEqual(['collect · £0.00']);
+  });
+
+  it('does not infer eligibility from hidden, untyped or other merchants’ products', () => {
+    const catalog = [
+      ...methods,
+      digital,
+      product('physical', ['online'], 'hidden'),
+      product('', ['local']),
+      { ...physical, pubkey: 'other' },
+    ];
+    expect(postageOptions(catalog, 'shop')).toEqual([]);
+    expect(postageOptions([physical, { ...methods[0], pubkey: 'other' }], 'shop')).toEqual([]);
+  });
+
+  it('never invents alternatives if the product feed or rates are missing or malformed', () => {
+    expect(postageOptions(methods, 'shop')).toEqual([]);
+    expect(
+      postageOptions(
+        [physical, rate('local', 'oops', 'GB'), { ...methods[0], kind: 30017 }],
+        'shop'
+      )
+    ).toEqual([]);
   });
 
   it('previews live public postage only when enabled and keeps the test recipient', () => {

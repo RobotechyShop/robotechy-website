@@ -22,14 +22,8 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
-import { useMerchantShippingOptions } from '@/hooks/useMerchantShippingOptions';
-import {
-  printPostageAuthor,
-  postageOptions,
-  postageLabel,
-  deliveredTotal,
-  type Postage,
-} from '@/lib/print/postage';
+import { usePrintPostage } from '@/hooks/usePrintPostage';
+import { postageLabel, deliveredTotal, type Postage } from '@/lib/print/postage';
 import { Header } from '@/components/Header';
 import { Footer } from '@/components/Footer';
 import { Button } from '@/components/ui/button';
@@ -92,8 +86,8 @@ function PrintWorkspace() {
   const [email, setEmail] = useState('');
   const [methodId, setMethodId] = useState('');
   const [submittedPostage, setSubmittedPostage] = useState<Postage>();
-  const shipping = useMerchantShippingOptions(true, printPostageAuthor());
-  const rates = postageOptions(shipping.data ?? []);
+  const shipping = usePrintPostage();
+  const rates = shipping.data ?? [];
   const selected = rates.find((rate) => rate.id === methodId);
   const method = submittedPostage ? submittedPostage.method : selected;
   const [loading, setLoading] = useState(false);

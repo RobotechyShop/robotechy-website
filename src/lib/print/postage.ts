@@ -1,6 +1,12 @@
 import type { NostrEvent } from '@nostrify/nostrify';
-import { formatPrice, parseShippingOptionEvent, type ShippingOptionData } from '@/lib/productUtils';
-import { shippingCostFor } from '@/lib/shippingSelection';
+import {
+  formatPrice,
+  parseProductEvent,
+  parseShippingOptionEvent,
+  type ShippingOptionData,
+} from '@/lib/productUtils';
+import { PRODUCT_KIND, SHIPPING_OPTION_KIND } from '@/lib/productAdmin';
+import { shippingCostFor, shippingOptionRef } from '@/lib/shippingSelection';
 import { decodeMerchantPubkey, MERCHANT_PUBKEY, PRODUCTION_MERCHANT_NPUB } from '@/lib/merchant';
 import type { estimate } from './estimate';
 
@@ -17,12 +23,26 @@ export interface Postage {
   method?: ShippingOptionData;
 }
 
-// A quote has no cart or delivery address yet. Display all published methods.
-export function postageOptions(events: NostrEvent[]) {
-  return events.flatMap((event) => {
-    const option = parseShippingOptionEvent(event);
-    return option ? [{ ...option, description: event.content.trim() }] : [];
-  });
+// The shop also publishes online delivery as a standard service. Use the
+// methods assigned to its physical products, regardless of name or price.
+export function postageOptions(events: NostrEvent[], author: string) {
+  const physicalRefs = new Set<string>();
+  for (const event of events) {
+    if (event.kind !== PRODUCT_KIND || event.pubkey !== author) continue;
+    const listing = parseProductEvent(event);
+    if (listing?.type?.format !== 'physical') continue;
+    if (listing.visibility && listing.visibility !== 'on-sale') continue;
+    for (const ref of listing.shippingOptions) physicalRefs.add(ref);
+  }
+  return events
+    .flatMap((event) => {
+      if (event.kind !== SHIPPING_OPTION_KIND || event.pubkey !== author) return [];
+      const option = parseShippingOptionEvent(event);
+      return option && physicalRefs.has(shippingOptionRef(option))
+        ? [{ ...option, description: event.content.trim() }]
+        : [];
+    })
+    .sort((a, b) => a.title.localeCompare(b.title));
 }
 
 function postageCost(method: ShippingOptionData) {
