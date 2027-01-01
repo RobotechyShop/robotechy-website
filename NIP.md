@@ -10,3 +10,34 @@ A guest uses a fresh signing identity and includes a reply email inside the requ
 Retry reuses the unconfirmed envelopes. Discard cannot undo an accepted message.
 Signed-in customers also receive encrypted copies. File keys and hashes stay inside
 the encrypted messages. Blossom receives ciphertext under a temporary upload identity.
+
+## Project sync
+
+A save uses a [NIP-78](https://github.com/nostr-protocol/nips/blob/master/78.md)
+kind 30078 application record inside a [NIP-59](https://github.com/nostr-protocol/nips/blob/master/59.md)
+seal and gift wrap. Each account gets its own independently encrypted envelope.
+Only the routing tags `p` (recipient) and `k` (30078) are visible. The project
+identifier, author, customer relationship and file keys stay inside the seal.
+Timing and traffic patterns can still correlate activity. This is not a chat
+message. No project database is written on the website or in the browser.
+
+The inner `d` is `robotechy-print/<uuid>`. Its `p` identifies the shop for a
+customer draft or the customer for a shop revision. The shop can also save
+to itself. The inner tags contain `title`, `description`, `filament`,
+`infill`, `ms` (Unix milliseconds) and the encrypted attachment tags from
+kind 15 when a file exists. Content is the encrypted blob URL or empty.
+Verify both signatures and the inner hash and author before displaying.
+
+The outer 1059 events are regular events. Group verified records by customer
+public key and project UUID across both authors. The customer is the other
+party in a shop exchange, or the shop itself for its own designs. Keep each
+distinct inner event ID once. Order versions by decreasing milliseconds,
+then increasing inner event ID. The newest available version heads the list.
+The history shows previous versions still available from the relays.
+
+Opening and saving any version or uploading a shop revision keeps the project
+UUID. Save as new and Send new project allocate fresh IDs. Encrypted envelopes
+and files can remain on third-party services or become unavailable. Publishing
+requires at least one relay acknowledgment per recipient.
+No public or unencrypted fallback is used. Old experimental local drafts are
+not automatically uploaded or deleted.

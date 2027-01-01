@@ -100,6 +100,22 @@ const PrivacyPolicy = () => {
           </section>
 
           <section>
+            <h2>Custom print projects</h2>
+            <p>
+              Unsaved work stays in this tab. Each time you save a project, you share its name,
+              settings, notes and design with RobotechyShop. Isaac can download the model and send
+              you a revision. Saving is separate from requesting a quote. The reply email field is
+              excluded from saved projects.
+            </p>
+            <p>
+              Your browser encrypts models before uploading them to Blossom. Nostr relays store
+              encrypted project records and may see recipient keys and timing. Sign in with the same
+              Nostr account to open available versions on another device. Earlier versions may
+              remain on relays. We cannot guarantee availability, so keep your own backup.
+            </p>
+          </section>
+
+          <section>
             <h2>Your browser and other services</h2>
             <p>
               This site uses browser storage for your basket, preferences, sign-in and message

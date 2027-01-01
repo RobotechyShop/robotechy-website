@@ -25,6 +25,9 @@ import { Textarea } from '@/components/ui/textarea';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import PrintBed from '@/components/print/PrintBed';
+import { CustomerProjects } from '@/components/print/CustomerProjects';
+import { printOwner } from '@/lib/print/owner';
+import { PrintProjects } from '@/components/print/PrintProjects';
 import { useCurrentUser } from '@/hooks/useCurrentUser';
 import { useUploadFile } from '@/hooks/useUploadFile';
 import {
@@ -40,6 +43,7 @@ import {
 import { BED, rotate, type Model } from '@/lib/print/model';
 import { readModel } from '@/lib/print/readModel';
 import { infillOptions } from '@/lib/print/estimate';
+import type { Project } from '@/lib/print/projects';
 import { guestEmail, prepareRequest } from '@/lib/print/request';
 
 export default function Custom3DPrints() {
@@ -61,7 +65,8 @@ export default function Custom3DPrints() {
 
 function PrintWorkspace() {
   const { user } = useCurrentUser();
-
+  const owner = user?.pubkey ?? 'guest';
+  const [saved, setSaved] = useState<Project>();
   const { nostr } = useNostr();
   const { mutateAsync: upload } = useUploadFile({ ephemeral: true });
   const input = useRef<HTMLInputElement>(null);
@@ -98,16 +103,17 @@ function PrintWorkspace() {
     ((user && !email.trim()) || validEmail) &&
     (quote ? quote.fits : notes.trim().length >= 10);
 
-  function resetForm() {
+  function loadProject(project?: Project) {
     setSent('');
     setCountry('');
     setMethodId('');
     setSubmittedPostage(undefined);
-    setFilename('');
-    setModel(undefined);
-    setFilament(defaultFilament);
-    setInfill(15);
-    setNotes('');
+    setSaved(project);
+    setFilename(project?.filename ?? '');
+    setModel(project?.model);
+    setFilament(project?.filament ?? defaultFilament);
+    setInfill(project?.infill ?? 15);
+    setNotes(project?.notes ?? '');
     setEmail('');
     setError('');
     setFileError('');
@@ -142,7 +148,7 @@ function PrintWorkspace() {
         setSubmittedPostage(postage);
         deliver = await prepareRequest(
           nostr,
-          { user, model, filament, infill, email, notes, postage },
+          { user, model, filament, infill, email, notes, postage, name: saved?.name },
           upload
         );
         setPending({ send: deliver, sender: user?.pubkey });
@@ -150,7 +156,7 @@ function PrintWorkspace() {
       await deliver();
       setPending(undefined);
       setSent(user ? 'Nostr' : 'email');
-
+      setSaved(undefined);
       setEmail('');
       setNotes('');
     } catch {
@@ -172,8 +178,21 @@ function PrintWorkspace() {
           <div>
             <h1 className="text-3xl sm:text-4xl font-bold tracking-tight">Custom 3D prints</h1>
             <p className="mt-2 text-muted-foreground">
-              Preview your design and submit it to Isaac for a confirmed price before printing.
+              Save your design or submit it to Isaac for a confirmed price before printing.
             </p>
+          </div>
+          <div className="flex flex-wrap gap-2 items-start">
+            {owner === printOwner() && <CustomerProjects />}
+            <PrintProjects
+              key={owner}
+              owner={owner}
+              draft={{ model, filename, filament, infill, notes }}
+              saved={saved}
+              disabled={sending || !!pending || loading}
+              saveDisabled={!!sent || !!fileError}
+              onSaved={setSaved}
+              onOpen={loadProject}
+            />
           </div>
         </div>
         <div className="grid gap-6 lg:grid-cols-[minmax(0,1.65fr)_minmax(360px,1fr)] items-start">
@@ -272,7 +291,7 @@ function PrintWorkspace() {
                     onClick={() => {
                       setModel(undefined);
                       setFilename('');
-
+                      setSaved(undefined);
                       setFileError('');
                       setError('');
                     }}
@@ -354,7 +373,9 @@ function PrintWorkspace() {
             </div>
             <p className="flex gap-2 mt-4 text-sm text-muted-foreground">
               <LockKeyhole className="shrink-0 h-4 w-4 mt-0.5" />
-              Your file stays on this device until you submit it. Closing the page clears your work.
+              {user
+                ? 'Saved projects are encrypted for you and RobotechyShop. Submit separately to request a quote.'
+                : 'Sign in to save projects. Closing this page clears your unsaved design.'}
             </p>
           </section>
           <form
@@ -487,7 +508,7 @@ function PrintWorkspace() {
                   Request sent
                 </h3>
                 <p className="text-sm">Isaac can reply by {sent} to confirm the price.</p>
-                <Button type="button" variant="outline" onClick={() => resetForm()}>
+                <Button type="button" variant="outline" onClick={() => loadProject()}>
                   <RotateCcw />
                   New request
                 </Button>

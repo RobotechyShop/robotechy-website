@@ -1,3 +1,4 @@
+import { readGiftWrap, type DecryptedMessage } from '@/lib/dmGiftWrap';
 import { useEffect, useState, ReactNode, useCallback, useMemo, useRef } from 'react';
 import { useMutation } from '@tanstack/react-query';
 import { useCurrentUser } from '@/hooks/useCurrentUser';
@@ -72,23 +73,6 @@ interface MessageProcessingResult {
 interface DecryptionResult {
   decryptedContent: string;
   error?: string;
-}
-
-interface DecryptedMessage extends NostrEvent {
-  decryptedContent?: string;
-  error?: string;
-  /** Non-DM gift wrap we silently skip — an ignore, NOT an error (not counted). */
-  ignored?: boolean;
-  isSending?: boolean;
-  clientFirstSeen?: number;
-  decryptedEvent?: NostrEvent; // For NIP-17: the inner kind 14/15 event
-  originalGiftWrapId?: string; // Store gift wrap ID for NIP-17 deduplication
-}
-
-interface NIP17ProcessingResult {
-  processedMessage: DecryptedMessage;
-  conversationPartner: string;
-  sealEvent: NostrEvent; // Return the seal so we can cache it
 }
 
 const DM_CONSTANTS = {
@@ -922,161 +906,8 @@ export function DMProvider({ children, config }: DMProviderProps) {
     [user, decryptNIP4Message, addMessageToState]
   );
 
-  // Process NIP-17 Gift Wrap
   const processNIP17GiftWrap = useCallback(
-    async (event: NostrEvent): Promise<NIP17ProcessingResult> => {
-      if (!user?.signer?.nip44) {
-        return {
-          processedMessage: {
-            ...event,
-            content: '',
-            decryptedContent: '',
-            error: 'No NIP-44 decryption available',
-          },
-          conversationPartner: event.pubkey,
-          sealEvent: event, // Return the event itself as fallback
-        };
-      }
-
-      try {
-        // Decrypt using the ephemeral sender's pubkey (event.pubkey)
-        const sealContent = await user.signer.nip44.decrypt(event.pubkey, event.content);
-        const sealEvent = JSON.parse(sealContent) as NostrEvent;
-
-        if (sealEvent.kind !== 13) {
-          console.log(`[DM] ⚠️ NIP-17 INVALID SEAL - expected kind 13, got ${sealEvent.kind}`, {
-            giftWrapId: event.id,
-            sealKind: sealEvent.kind,
-          });
-          return {
-            processedMessage: {
-              ...event,
-              content: '',
-              decryptedContent: '',
-              error: `Invalid Seal format - expected kind 13, got ${sealEvent.kind}`,
-            },
-            conversationPartner: event.pubkey,
-            sealEvent: event, // Return the gift wrap as fallback
-          };
-        }
-
-        // Sender authentication. NOTE: canonical NIP-59 uses a SIGNED kind-13
-        // seal, but this app makes an app-specific choice — its seal is built
-        // without `id`/`sig` (only the gift wrap is signed, with an ephemeral
-        // key). So we do NOT signature-verify the seal (a previous
-        // verifyEvent(sealEvent) here rejected EVERY message). Instead, auth
-        // relies on NIP-44 decrypt + pubkey binding: the seal content is
-        // encrypted with the real sender's key, so it only decrypts when keyed
-        // to the genuine `sealEvent.pubkey` (a forged pubkey fails), and the
-        // rumor↔seal pubkey match below rejects any remaining spoof.
-        const messageContent = await user.signer.nip44.decrypt(sealEvent.pubkey, sealEvent.content);
-        const messageEvent = JSON.parse(messageContent) as NostrEvent;
-
-        // Authenticate the sender: in NIP-59 the seal (kind 13) pubkey is the
-        // authenticated sender, so the inner rumor's pubkey MUST match the seal's
-        // pubkey. A mismatch means the rumor's `pubkey` was forged (spoofing) -
-        // reject the message and don't surface it.
-        if (messageEvent.pubkey !== sealEvent.pubkey) {
-          console.warn(
-            `[DM] ⚠️ NIP-17 SENDER SPOOFING - inner rumor pubkey does not match seal pubkey`,
-            {
-              giftWrapId: event.id,
-              sealPubkey: sealEvent.pubkey,
-              rumorPubkey: messageEvent.pubkey,
-            }
-          );
-          return {
-            processedMessage: {
-              ...event,
-              content: '',
-              decryptedContent: '',
-              error: 'Sender not authenticated - inner rumor pubkey does not match seal pubkey',
-            },
-            conversationPartner: event.pubkey,
-            sealEvent, // Return the seal
-          };
-        }
-
-        // Accept kind 14 (text), 15 (files/attachments), and the Gamma Markets
-        // commerce rumors: kind 16 (order/payment-request/status/shipping) and
-        // kind 17 (payment receipt). The full inner event (incl. tags) is exposed
-        // via decryptedEvent so callers can read structured commerce data.
-        const SUPPORTED_INNER_KINDS = [14, 15, 16, 17];
-        if (!SUPPORTED_INNER_KINDS.includes(messageEvent.kind)) {
-          // Non-DM inner kinds (e.g. kind 7 reactions) are common relay noise —
-          // not an error. Return `ignored` (not `error`) so callers skip silently
-          // without logging or incrementing the NIP-17 error counter.
-          console.debug(
-            `[DM] Ignoring NIP-17 gift wrap with non-DM inner kind ${messageEvent.kind}`,
-            {
-              giftWrapId: event.id,
-              innerKind: messageEvent.kind,
-              expectedKinds: SUPPORTED_INNER_KINDS,
-            }
-          );
-          return {
-            processedMessage: {
-              ...event,
-              content: '',
-              decryptedContent: '',
-              ignored: true,
-            },
-            conversationPartner: event.pubkey,
-            sealEvent, // Return the seal
-          };
-        }
-
-        let conversationPartner: string;
-        if (sealEvent.pubkey === user.pubkey) {
-          const recipient = messageEvent.tags.find(([name]) => name === 'p')?.[1];
-          if (!recipient || recipient === user.pubkey) {
-            return {
-              processedMessage: {
-                ...event,
-                content: '',
-                decryptedContent: '',
-                error: 'Invalid recipient - malformed p tag',
-              },
-              conversationPartner: event.pubkey,
-              sealEvent, // Return the seal
-            };
-          } else {
-            conversationPartner = recipient;
-          }
-        } else {
-          conversationPartner = sealEvent.pubkey;
-        }
-
-        return {
-          processedMessage: {
-            ...messageEvent,
-            id:
-              messageEvent.id ||
-              `missing-nip17-inner-${messageEvent.created_at}-${messageEvent.pubkey.substring(0, 8)}-${messageEvent.content.substring(0, 16)}`,
-            decryptedContent: messageEvent.content, // Plaintext from inner message
-          },
-          conversationPartner,
-          sealEvent, // Return the seal (kind 13) for storage
-        };
-      } catch (error) {
-        console.error('[DM] Failed to process NIP-17 gift wrap:', {
-          giftWrapId: event.id,
-          error: error instanceof Error ? error.message : String(error),
-        });
-        nip17ErrorLogger(error as Error);
-        return {
-          processedMessage: {
-            ...event,
-            content: '',
-            decryptedContent: '',
-            error:
-              error instanceof Error ? error.message : 'Failed to decrypt or parse NIP-17 message',
-          },
-          conversationPartner: event.pubkey,
-          sealEvent: event, // Return the gift wrap as fallback
-        };
-      }
-    },
+    (event: NostrEvent) => readGiftWrap(event, user, nip17ErrorLogger),
     [user]
   );
 
