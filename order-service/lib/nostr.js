@@ -3,7 +3,7 @@
  */
 
 import { SimplePool, getEventHash, nip59 } from 'nostr-tools';
-import { randomInt } from 'node:crypto';
+import { randomInt, randomUUID } from 'node:crypto';
 import { listedRelays, PublicRelaySocket } from './publicRelay.js';
 import { deadline, SignerTimeout } from './shopSigner.js';
 import WebSocket from 'ws';
@@ -11,6 +11,8 @@ import { isSignedEvent } from './eventArchive.js';
 
 // Set WebSocket for nostr-tools in Node.js environment
 globalThis.WebSocket = WebSocket;
+
+class DecryptUnavailable extends Error {}
 
 export class NostrClient {
   constructor(signer, fallbackRelays) {
@@ -88,10 +90,7 @@ export class NostrClient {
       }
 
       // Step 1: decrypt the wrap with the ephemeral pubkey -> seal (kind 13)
-      const sealJson = await deadline(
-        this.signer.nip44Decrypt(giftWrapEvent.pubkey, giftWrapEvent.content),
-        10000
-      );
+      const sealJson = await this.decrypt(giftWrapEvent.pubkey, giftWrapEvent.content);
       const seal = JSON.parse(sealJson);
 
       if (seal.kind !== 13) {
@@ -120,7 +119,7 @@ export class NostrClient {
         return null;
 
       // Step 2: decrypt the seal with the real sender's pubkey -> inner rumor
-      const rumorJson = await deadline(this.signer.nip44Decrypt(seal.pubkey, seal.content), 10000);
+      const rumorJson = await this.decrypt(seal.pubkey, seal.content);
       const rumor = JSON.parse(rumorJson);
 
       // Bind the rumor to the seal: the rumor's claimed author must be the seal's
@@ -135,12 +134,32 @@ export class NostrClient {
 
       return rumor;
     } catch (error) {
-      if (error instanceof SignerTimeout) throw error;
-      // Bad ciphertext and offline signers must not be treated alike.
-      await deadline(this.signer.ping(), 10000);
+      if (error instanceof SignerTimeout || error instanceof DecryptUnavailable) throw error;
       console.warn('[Nostr] Failed to unwrap gift wrap');
       return null;
     }
+  }
+
+  async decrypt(pubkey, ciphertext) {
+    try {
+      const text = await deadline(this.signer.nip44Decrypt(pubkey, ciphertext), 10000);
+      if (typeof text !== 'string' || !text.length) throw new DecryptUnavailable();
+      return text;
+    } catch (error) {
+      // A remote denial cannot reliably be distinguished from corrupt
+      // ciphertext. Let InboxBatch retry and quarantine without acknowledging.
+      if (error instanceof SignerTimeout) throw error;
+      throw new DecryptUnavailable('Remote decryption unavailable');
+    }
+  }
+
+  // Exercise all three delegated permissions locally. Publish nothing.
+  async checkSigner() {
+    const challenge = randomUUID();
+    const encrypted = await deadline(this.signer.nip44Encrypt(this.pubkey, challenge), 5000);
+    if ((await this.decrypt(this.pubkey, encrypted)) !== challenge)
+      throw new DecryptUnavailable('Signer self-test failed');
+    await this.signSeal(encrypted);
   }
 
   async wrapFor(recipient, rumor) {
@@ -155,13 +174,18 @@ export class NostrClient {
     };
     inner.id = getEventHash(inner);
     const content = await deadline(this.signer.nip44Encrypt(recipient, JSON.stringify(inner)));
+    return nip59.createWrap(await this.signSeal(content), recipient);
+  }
+
+  async signSeal(content) {
+    const now = Math.floor(Date.now() / 1000);
     const template = { kind: 13, tags: [], content, created_at: now - randomInt(172800) };
     const expected = getEventHash({ ...template, pubkey: this.pubkey });
     const seal = await deadline(this.signer.signEvent(template));
     if (seal.id !== expected || !isSignedEvent(seal) || getEventHash(seal) !== expected) {
       throw new Error('Unexpected shop signature');
     }
-    return nip59.createWrap(seal, recipient);
+    return seal;
   }
 
   /**
@@ -232,20 +256,26 @@ export class NostrClient {
       try {
         // Dedup entries age out even if the inbox is quiet. Never re-open
         // older wraps after their order or cancellation record has expired.
-        if (sinceLookbackSeconds > 0)
-          since = Math.max(since, Math.floor(Date.now() / 1000) - sinceLookbackSeconds);
+        const pollTime = Math.floor(Date.now() / 1000);
+        if (sinceLookbackSeconds > 0) since = Math.max(since, pollTime - sinceLookbackSeconds);
         const events = await this.pool.querySync(
           this.relays,
           { ...filter, since },
           { maxWait: 8000 }
         );
         if (!running) return;
-        const eligible = sinceLookbackSeconds > 0
-          ? events.filter((e) => Number.isSafeInteger(e.created_at) && e.created_at >= since)
-          : events;
+        const eligible =
+          sinceLookbackSeconds > 0
+            ? events.filter(
+                (e) =>
+                  Number.isSafeInteger(e.created_at) &&
+                  e.created_at >= since &&
+                  e.created_at <= pollTime
+              )
+            : events;
         await batch.run(eligible, onEvent, () => running);
         const now = Math.floor(Date.now() / 1000);
-        for (const event of events) {
+        for (const event of eligible) {
           if (Number.isSafeInteger(event.created_at))
             since = Math.max(since, Math.min(now, event.created_at) - sinceLookbackSeconds);
         }

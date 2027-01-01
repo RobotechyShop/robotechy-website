@@ -6,6 +6,7 @@ import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync, readFileSync, writeFileSync, statSync, chmodSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { generateSecretKey, nip59, nip44, finalizeEvent } from 'nostr-tools';
 import { InboxBatch, NostrClient } from '../lib/nostr.js';
 import { SignerTimeout } from '../lib/shopSigner.js';
 import { ProcessedStore } from '../lib/processedStore.js';
@@ -15,7 +16,7 @@ import {
   retryDeliveries,
   recheckSettlements,
 } from '../index.js';
-import { orderRumor, shopCatalog, RATES, merchantPk } from './helpers/shop.js';
+import { orderRumor, shopCatalog, RATES, merchantPk, merchantSk } from './helpers/shop.js';
 const buyer = 'b'.repeat(64);
 const proof = '3a'.repeat(32);
 const invoice = {
@@ -324,7 +325,9 @@ test('quiet inbox cannot replay a cancellation after the dedup window', async (t
   client.pool.querySync = async (_, filter) => {
     cursors.push(filter.since);
     // Include a stale wrap even if the relay ignores the query floor.
-    return cursors.length === 1 ? [old] : [old, recent];
+    return cursors.length === 1
+      ? [old]
+      : [old, recent, { id: 'future', created_at: start + 3 * day }];
   };
   const stop = client.subscribe(
     { since: start - 2 * day },
@@ -394,8 +397,50 @@ test('invoice retries reuse the original message timestamps across restarts', as
   await retryDeliveries(client, restore());
   assert.deepEqual(
     messages.map((m) => m.kind),
-    [16, 16, 14]
+    [16, 14, 16]
   );
-  assert.deepEqual(messages[0], messages[1]);
+  assert.deepEqual(messages[0], messages[2]);
   assert.ok(messages.every((m) => m.created_at === start));
+});
+
+test('a responsive signer without decrypt permission cannot acknowledge an order or pass readiness', async (t) => {
+  const { store, restore } = fixture(t);
+  let denied = 'decrypt';
+  const signer = {
+    ping: async () => 'pong',
+    nip44Encrypt: async (pk, text) => nip44.encrypt(text, nip44.getConversationKey(merchantSk, pk)),
+    nip44Decrypt: async (pk, data) => {
+      if (denied === 'decrypt') throw Error('unauthorized');
+      return nip44.decrypt(data, nip44.getConversationKey(merchantSk, pk));
+    },
+    signEvent: async (template) => {
+      if (denied === 'sign') throw Error('unauthorized');
+      return finalizeEvent(template, merchantSk);
+    },
+  };
+  const client = new NostrClient(signer, []);
+  client.pubkey = merchantPk;
+  const wrap = nip59.wrapEvent(
+    { kind: 16, tags: [['p', merchantPk]], content: 'order' },
+    generateSecretKey(),
+    merchantPk
+  );
+  const handled = [];
+  const receive = async (event) => {
+    const rumor = await client.unwrapGiftWrap(event);
+    if (rumor) handled.push(rumor.content);
+  };
+  assert.equal(await signer.ping(), 'pong');
+  await assert.rejects(client.checkSigner());
+  await new InboxBatch(store).run([wrap], receive);
+  assert.equal(store.wraps.has(wrap.id), false);
+  const restarted = restore();
+  assert.equal(restarted.wraps.has(wrap.id), false);
+  denied = 'sign';
+  await assert.rejects(client.checkSigner());
+  denied = '';
+  await client.checkSigner();
+  await new InboxBatch(restarted).run([wrap], receive);
+  await new InboxBatch(restore()).run([wrap], receive);
+  assert.deepEqual(handled, ['order']);
 });

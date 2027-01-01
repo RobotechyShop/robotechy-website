@@ -355,13 +355,13 @@ async function processOrder(
   // Skip if already processed (persisted across restarts to avoid re-invoicing).
   // An issued-invoice record outlives the 2-day dedup entry, so a replayed
   // order id is still recognised and never overwrites the original invoice.
+  const issued = store.getInvoice?.(order.orderId);
+  if (issued?.deliveryPending && issued.buyerPubkey === order.buyerPubkey) {
+    return deliverInvoice(nostrClient, store, order.orderId, issued);
+  }
   const held = pending.get(order.orderId);
   const resuming = held === order;
-  if (
-    (held && held !== order) ||
-    (store.hasOrder(order.orderId) && !resuming) ||
-    store.getInvoice?.(order.orderId)
-  ) {
+  if ((held && held !== order) || (store.hasOrder(order.orderId) && !resuming) || issued) {
     console.log('[Order] Skipping duplicate order');
     return;
   }
@@ -440,61 +440,44 @@ async function processOrder(
   await deliverInvoice(nostrClient, store, order.orderId, store.getInvoice(order.orderId));
 }
 
-// Persist the pending flag with the invoice before contacting the signer.
-// Retry the original invoice on recovery, never create a replacement.
+// Persist each acknowledgement separately. An ambiguous timeout must not
+// suppress the other format or cause another Lightning invoice to be issued.
 const delivering = new Set();
-async function deliverInvoice(nostrClient, store, orderId, record) {
-  if (delivering.has(orderId)) return;
-  delivering.add(orderId);
-  const { amountSats: amount, invoice, buyerPubkey } = record;
-  const order = { orderId, buyerPubkey };
+async function deliverInvoice(client, store, id, record) {
+  if (!record?.deliveryPending || record.paidAt || delivering.has(id)) return;
+  const { amountSats, invoice, buyerPubkey, createdAt } = record;
+  if (Date.now() / 1000 - createdAt >= 900) return;
+  delivering.add(id);
   try {
-    // Build the Kind 16 Type 2 payment request rumor and gift-wrap it to the buyer.
-    // The structured invoice data lives in the rumor tags; we fold a human-readable
-    // note into the content. No plaintext event and no NIP-04 DM are published -
-    // the whole payment request rides inside the encrypted NIP-17 gift wrap.
-    const paymentRequestRumor = createPaymentRequestEvent(
-      order.orderId,
-      order.buyerPubkey,
-      amount,
-      invoice
-    );
-    // Preserve the inner message IDs through missed ACKs and restarts.
-    paymentRequestRumor.created_at = record.createdAt;
-    paymentRequestRumor.content = formatInvoiceNote(order.orderId, amount);
-
-    console.log(`[Order] Sending gift-wrapped payment request to buyer...`);
     if (!record.cardDelivered) {
-      await nostrClient.sendGiftWrap(order.buyerPubkey, paymentRequestRumor);
-      store.markCardDelivered?.(orderId);
+      const card = createPaymentRequestEvent(id, buyerPubkey, amountSats, invoice);
+      card.created_at = createdAt;
+      card.content = formatInvoiceNote(id, amountSats);
+      try {
+        await client.sendGiftWrap(buyerPubkey, card);
+        store.markCardDelivered(id);
+      } catch {
+        console.warn('[Order] Invoice card unconfirmed');
+      }
     }
-    // ALSO deliver the SAME invoice as a gift-wrapped NIP-17 kind-14 chat note.
-    // Generic NIP-17 clients (0xchat, Amethyst DM view) can't render the kind-16
-    // order card, so they'd never show the invoice; the kind-14 fallback makes the
-    // raw BOLT11 visible (and tappable) there. Crucially it reuses `invoice` — the
-    // one and only invoice generated above — and carries the SAME ['order', id]
-    // tag as the kind-16 event so rich clients can correlate/dedupe the two. This
-    // is safe re #7: one BOLT11 settles once; a second pay attempt simply fails.
-    const invoiceChatRumor = {
-      created_at: record.createdAt,
-      kind: 14,
-      content: formatInvoiceChatNote(order.orderId, amount, invoice),
-      tags: [
-        ['p', order.buyerPubkey],
-        ['order', order.orderId],
-      ],
-    };
-
-    if (store.getInvoice(orderId)?.paidAt) return;
-    console.log('[Order] Sending gift-wrapped kind-14 invoice note to buyer...');
-    await nostrClient.sendGiftWrap(order.buyerPubkey, invoiceChatRumor);
-
-    store.markDelivered?.(orderId);
-    console.log('[Order] Payment request sent');
-  } catch {
-    console.error('[Order] Payment message delivery incomplete');
+    if (!record.chatDelivered && !store.getInvoice(id)?.paidAt) {
+      try {
+        await client.sendGiftWrap(buyerPubkey, {
+          kind: 14,
+          created_at: createdAt,
+          content: formatInvoiceChatNote(id, amountSats, invoice),
+          tags: [
+            ['p', buyerPubkey],
+            ['order', id],
+          ],
+        });
+        store.markChatDelivered(id);
+      } catch {
+        console.warn('[Order] Invoice message unconfirmed');
+      }
+    }
   } finally {
-    delivering.delete(orderId);
+    delivering.delete(id);
   }
 }
 
@@ -616,8 +599,8 @@ export async function retryDeliveries(client, store = processedStore) {
   for (const [id, record] of store.invoices) {
     if (!record.deliveryPending || record.paidAt || delivering.has(id)) continue;
     if (Date.now() / 1000 - record.createdAt >= 900) {
-      // A missing chat copy is not grounds to cancel a delivered order card.
-      if (record.cardDelivered) store.markDelivered(id);
+      // Either format gives the buyer a payable invoice.
+      if (record.cardDelivered || record.chatDelivered) store.markDelivered(id);
       else store.markDeliveryExpired(id);
       continue;
     }
@@ -640,6 +623,8 @@ async function main() {
   stage = 'relay setup';
   const nostrClient = new NostrClient(signer, config.fallbackRelays);
   await nostrClient.init();
+  stage = 'signer permissions';
+  await deadline(nostrClient.checkSigner(), 15000);
   stage = 'lightning monitor';
   const jobs = new Set();
   let stopping = false,
@@ -653,18 +638,20 @@ async function main() {
   lightningMonitor = startHealthMonitor(config.lightningAddress, {
     onChange: (status) => {
       if (stopping) return;
-      if (status.healthy) track(retryPendingOrders(nostrClient));
-      else writePaymentsStatus(status);
+      if (status.healthy && !misses) track(retryPendingOrders(nostrClient));
+      else writePaymentsStatus({ healthy: false });
     },
   });
   await lightningMonitor.ready;
-  const heartbeat = async () => {
+  const heartbeat = async (initial = false) => {
     if (processedStore.failed) {
       report('order store', { code: 'STORE_WRITE' });
       return shutdown(1);
     }
     try {
-      await deadline(signer.ping(), 15000);
+      if (!initial) await deadline(nostrClient.checkSigner(), 15000);
+      if (misses && lightningMonitor.isHealthy() && !stopping)
+        track(retryPendingOrders(nostrClient));
       misses = 0;
     } catch (error) {
       report('signer heartbeat', error);
@@ -710,6 +697,7 @@ async function main() {
     giftWrapFilter,
     async (giftWrap) => {
       if (processedStore.failed) throw Error('Order storage unavailable');
+      if (misses) return false;
       const rumor = await nostrClient.unwrapGiftWrap(giftWrap);
       if (!rumor) {
         return; // Not decryptable / not authenticated / not for us
@@ -749,7 +737,7 @@ async function main() {
   }
   process.on('SIGINT', () => void shutdown(0));
   process.on('SIGTERM', () => void shutdown(0));
-  void heartbeat();
+  void heartbeat(true);
 
   // Keep alive
   console.log('[Service] Waiting for orders... (Ctrl+C to stop)\n');

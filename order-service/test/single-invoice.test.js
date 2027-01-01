@@ -283,6 +283,45 @@ test('a lost buyer ACK retries one encrypted invoice, never the order', async ()
   assert.equal(await client.unwrapGiftWrap(events[2]), null);
 });
 
+test('two lost card ACKs still deliver chat and recover the same invoice on replay', async () => {
+  const { generateSecretKey, getPublicKey, nip59 } = await import('nostr-tools');
+  const { NostrClient } = await import('../lib/nostr.js');
+  const { merchantSk } = await import('./helpers/shop.js');
+  const buyerKey = generateSecretKey();
+  const buyer = getPublicKey(buyerKey);
+  const order = buildOrderRumor({ buyerPubkey: buyer });
+  const { finalizeEvent, nip44 } = await import('nostr-tools');
+  const client = new NostrClient({
+    signEvent: async (template) => finalizeEvent(template, merchantSk),
+    nip44Encrypt: async (pk, text) => nip44.encrypt(text, nip44.getConversationKey(merchantSk, pk)),
+    nip44Decrypt: async (pk, text) => nip44.decrypt(text, nip44.getConversationKey(merchantSk, pk)),
+  }, []);
+  client.pubkey = merchantPk;
+  client.relays = ['wss://example.invalid'];
+  client.inbox = async () => [];
+  const events = [];
+  client.pool.publish = (_urls, wrap) => {
+    events.push(wrap);
+    return [events.length <= 2 ? Promise.reject(Error('lost ACK')) : Promise.resolve('ok')];
+  };
+  await handleOrder(order, client, deps());
+  assert.equal(events.length, 4);
+  assert.equal(events[0].id, events[1].id);
+  const chat = nip59.unwrapEvent(events[2], buyerKey);
+  assert.equal(chat.kind, 14);
+  assert.ok(chat.content.includes(FAKE_BOLT11));
+  await handleOrder({ ...order, pubkey: getPublicKey(generateSecretKey()) }, client, deps());
+  assert.equal(events.length, 4, 'another buyer cannot trigger a resend');
+  await Promise.all([handleOrder(order, client, deps()), handleOrder(order, client, deps())]);
+  assert.equal(generateInvoiceSpy.calls.length, 1);
+  assert.equal(events.length, 6);
+  const card = nip59.unwrapEvent(events[4], buyerKey);
+  assert.equal(card.kind, 16);
+  assert.equal(paymentTagOf(card)[2], FAKE_BOLT11);
+  assert.deepEqual(nip59.unwrapEvent(events[0], buyerKey), card);
+  assert.deepEqual(nip59.unwrapEvent(events[5], merchantSk), card);
+});
+
 test('a duplicate order is skipped — no second invoice and no further gift wraps', async () => {
   const order = buildOrderRumor();
   await handleOrder(order, nostrClient, deps());
@@ -398,8 +437,6 @@ test('signer recovery delivers the pending invoice without creating another', as
   const id = tagValue(order, 'order');
   const record = store.getInvoice(id);
   assert.equal(record.deliveryPending, true);
-  record.createdAt = Date.now() / 1000;
-  store.markDelivered = key => { delete store.getInvoice(key).deliveryPending; };
   await retryDeliveries(nostrClient, store);
   await retryDeliveries(nostrClient, store);
   await handleOrder(order, nostrClient, deps());
@@ -415,15 +452,12 @@ test('a failed readable copy retries only the note without repeating the card', 
     if (rumor.kind === 14) throw new Error('offline');
     return send(pk, rumor);
   }};
-  store.markCardDelivered = key => { store.getInvoice(key).cardDelivered = true; };
-  store.markDelivered = key => { delete store.getInvoice(key).deliveryPending; };
   await handleOrder(order, failNote, deps());
   const id = tagValue(order, 'order');
   const record = store.getInvoice(id);
   assert.equal(record.cardDelivered,true);
-  record.createdAt = Date.now() / 1000;
   await retryDeliveries(nostrClient, store);
   assert.equal(giftWrapsOfKind(nostrClient,16).length,1);
   assert.equal(giftWrapsOfKind(nostrClient,14).length,1);
-  assert.equal(record.deliveryPending,undefined);
+  assert.equal(store.getInvoice(id).deliveryPending, false);
 });

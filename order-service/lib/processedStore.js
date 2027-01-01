@@ -47,6 +47,7 @@ const invoiceFields = [
   'deliveryExpired',
   'deliveryPending',
   'cardDelivered',
+  'chatDelivered',
   'receiptVerified',
   'expiryNotified',
 ];
@@ -82,6 +83,7 @@ function validInvoiceEntries(source) {
           'deliveryExpired',
           'deliveryPending',
           'cardDelivered',
+          'chatDelivered',
           'receiptVerified',
           'expiryNotified',
         ].every((key) => r[key] === undefined || typeof r[key] === 'boolean') &&
@@ -317,9 +319,17 @@ export class ProcessedStore {
     });
   }
   markCardDelivered(id) {
+    this.recordDelivery(id, 'cardDelivered');
+  }
+  markChatDelivered(id) {
+    this.recordDelivery(id, 'chatDelivered');
+  }
+  recordDelivery(id, field) {
     const record = this.invoices.get(id);
-    if (record?.deliveryPending)
-      this.commit(() => this.invoices.set(id, { ...record, cardDelivered: true }));
+    if (!record?.deliveryPending || record.paidAt) return;
+    const updated = { ...record, [field]: true };
+    updated.deliveryPending = !(updated.cardDelivered && updated.chatDelivered);
+    this.commit(() => this.invoices.set(id, updated));
   }
   markDelivered(id) {
     const record = this.invoices.get(id);
