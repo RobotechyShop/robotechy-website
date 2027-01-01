@@ -6,7 +6,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { generateSecretKey, getPublicKey, finalizeEvent, nip44 } from 'nostr-tools';
+import { generateSecretKey, getPublicKey, finalizeEvent, nip44, nip59 } from 'nostr-tools';
 import { NostrClient } from '../lib/nostr.js';
 
 const now = () => Math.floor(Date.now() / 1000);
@@ -209,22 +209,28 @@ test('unwrap failure logs a fixed reason without the malformed private contents'
   assert.deepEqual(warnings, [['[Nostr] Failed to unwrap gift wrap']]);
 });
 
-test('requires buyer delivery and treats sender-copy failure as non-fatal', async () => {
+test('requires buyer delivery and treats sender-copy failure as non-fatal', async (t) => {
   const merchantKey = generateSecretKey();
-  const buyer = getPublicKey(generateSecretKey());
+  const buyerKey = generateSecretKey();
+  const buyer = getPublicKey(buyerKey);
   const client = new NostrClient(merchantKey, []);
   client.pubkey = getPublicKey(merchantKey);
   client.relays = ['wss://example.invalid'];
   client.getPublishRelays = async () => client.relays;
-  const rumor = {kind:14, tags:[['p',buyer]],content:'Test invoice'};
+  const rumor = { kind: 14, tags: [['p', buyer]], content: 'Test invoice' };
   const published = [];
+  const sentAt = Date.now();
+  t.mock.method(Date, 'now', () => sentAt + published.length * 2000);
   client.pool.publish = (_urls, event) => {
     published.push(event);
     return published.length === 1 ? [Promise.resolve('ok')] : [Promise.reject(Error('offline'))];
   };
   await client.sendGiftWrap(buyer, rumor);
   assert.equal(published.length, 2);
-  assert.equal(published[1].tags[0][1], client.pubkey);
-  await assert.rejects(client.sendGiftWrap(buyer,rumor));
+  assert.deepEqual(published[1].tags, [['p', client.pubkey]]);
+  const message = nip59.unwrapEvent(published[0], buyerKey);
+  assert.deepEqual(message.tags, [['p', buyer]]);
+  assert.deepEqual(nip59.unwrapEvent(published[1], merchantKey), message);
+  await assert.rejects(client.sendGiftWrap(buyer, rumor));
   assert.equal(published.length, 3);
 });

@@ -288,6 +288,8 @@ export class NostrClient {
    * @returns {Promise<import('nostr-tools').Event>} the published gift wrap
    */
   async sendGiftWrap(recipientPubkey, rumor) {
+    // Keep one message ID even if relay delivery crosses a second boundary.
+    rumor = { ...rumor, created_at: rumor.created_at ?? Math.floor(Date.now() / 1000) };
     // nip59.wrapEvent builds rumor (pubkey = merchant, unsigned), seal (kind 13,
     // signed by merchant, nip44-encrypted to recipient), and wrap (kind 1059,
     // signed by a fresh ephemeral key, nip44-encrypted to recipient, single
