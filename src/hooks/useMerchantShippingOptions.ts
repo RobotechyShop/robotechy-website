@@ -5,12 +5,8 @@ import { MERCHANT_PUBKEY } from '@/lib/merchant';
 import { SHIPPING_OPTION_KIND } from '@/lib/productAdmin';
 
 /**
- * Fetches ALL shipping-option events (kind 30406) authored by the merchant — the
- * owner's shipping methods/zones/costs, for the management UI. (Distinct from
- * `useShippingOptions`, which resolves the specific options a product references.)
- *
- * @param enabled - set false to skip the relay query entirely (e.g. the checkout
- *   only needs this as a fallback when the products reference no options).
+ * Fetches ALL shipping-option events (kind 30406) authored by the merchant — shared
+ * by checkout and the shipping management UI.
  */
 export function useMerchantShippingOptions(enabled = true) {
   return useShopQuery({
@@ -23,6 +19,7 @@ export function useMerchantShippingOptions(enabled = true) {
       // per shipping option (and edits target the current version).
       const newestByD = new Map<string, NostrEvent>();
       for (const event of events) {
+        if (event.kind !== SHIPPING_OPTION_KIND || event.pubkey !== MERCHANT_PUBKEY) continue;
         const d = event.tags.find(([name]) => name === 'd')?.[1];
         if (!d) continue;
         const existing = newestByD.get(d);

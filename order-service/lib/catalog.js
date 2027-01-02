@@ -12,7 +12,7 @@ const CATALOG_QUERY_WAIT_MS = 8000;
  * @param {{ querySync: Function }} pool - a nostr-tools SimplePool (it also
  *   verifies signatures on receipt; buildVerifiedCatalog re-checks regardless)
  * @param {string[]} relays
- * @param {{ items: Array<{ ref: string }> }} order
+ * @param {{ items: Array<{ ref: string }>, shippingRef?: string }} order
  * @param {string} merchantPubkey
  * @returns {Promise<ReturnType<typeof buildVerifiedCatalog>>}
  * @throws when no relay returned anything at all — a relay outage must leave
@@ -51,5 +51,19 @@ export async function loadCatalog(pool, relays, order, merchantPubkey) {
   if (listings.length === 0) {
     throw new Error('Catalog unavailable: no relay returned the ordered listings');
   }
-  return buildVerifiedCatalog(events, merchantPubkey);
+  const catalog = buildVerifiedCatalog(events, merchantPubkey);
+  if (order.shippingRef && !catalog.shippingOptions.size) {
+    throw new Error('Catalog unavailable: no verified shipping options');
+  }
+  // A partial response must not permanently cancel an otherwise valid order.
+  // Only retry merchant coordinates, leaving foreign references to pricing.
+  const missingItem = dTags.some((d) => !catalog.listings.has(`${PRODUCT_KIND}:${merchantPubkey}:${d}`));
+  if (missingItem) throw new Error('Catalog unavailable: incomplete ordered listings');
+  if (order.shippingRef?.startsWith(`${SHIPPING_OPTION_KIND}:${merchantPubkey}:`) &&
+      !catalog.shippingOptions.has(order.shippingRef) &&
+      [...catalog.listings.values()].every((listing) =>
+        listing.tags.some(([name, ref]) => name === 'shipping_option' && ref === order.shippingRef))) {
+    throw new Error('Catalog unavailable: missing requested shipping option');
+  }
+  return catalog;
 }

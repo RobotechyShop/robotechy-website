@@ -9,8 +9,7 @@
  *   - listing price          src/lib/productUtils.ts      parseProductEvent (currency defaults to USD)
  *   - cart subtotal          src/hooks/useCart.ts         totalPrice (parseFloat(price) * quantity)
  *   - shipping refs + extra  src/lib/shippingSelection.ts collectCartShippingRefs / shippingCostFor
- *   - which options apply    src/hooks/useCheckoutShippingOptions.ts (referenced, else all
- *                            merchant options, else ShippingForm's legacy zones)
+ *   - which options apply    src/lib/shippingSelection.ts cartShippingOptions
  *   - fiat -> sats           src/hooks/useExchangeRate.ts convertToSats
  *   - order total            src/hooks/useGammaCheckout.ts submitOrder (items + shipping, each
  *                            converted in its own currency)
@@ -20,13 +19,13 @@
  * cart is priced per currency (the website adds raw amounts as if they shared
  * the first item's currency); negative prices are refused; the chosen shipping
  * option must cover the ship-to country (src/lib/shippingSelection.ts
- * shipsToCountry), and when that country can't be determined only
- * unrestricted options are accepted.
+ * shipsToCountry).
  *
  * Everything here is pure (no network, no clock): the catalog and the exchange
  * rates are passed in, so every branch is unit-testable.
  */
 
+import { toAlpha2 } from './countryCodes.js';
 import { isSignedEvent } from './eventArchive.js';
 import { destinationCountry, MAX_ORDER_SATS } from './orderParser.js';
 export { destinationCountry };
@@ -56,62 +55,10 @@ export const FIAT_RATE_TOLERANCE = 0.05;
 /** A buyer amount above this multiple of our total is refused as nonsense. */
 export const MAX_OVERSTATEMENT = 2;
 
-/**
- * The website's legacy shipping zones (src/components/checkout/ShippingForm.tsx
- * DEFAULT_SHIPPING_OPTIONS), offered only when the merchant publishes NO
- * shipping options at all. They aren't events, so the order carries no
- * `shipping` tag and we can't tell which one was picked: an order is accepted
- * when its amount matches one of them.
- */
-const LEGACY_EU_COUNTRIES = [
-  'AT',
-  'BE',
-  'BG',
-  'HR',
-  'CY',
-  'CZ',
-  'DK',
-  'EE',
-  'FI',
-  'FR',
-  'DE',
-  'GR',
-  'HU',
-  'IE',
-  'IS',
-  'IT',
-  'LI',
-  'LT',
-  'LU',
-  'LV',
-  'MT',
-  'NL',
-  'NO',
-  'PL',
-  'PT',
-  'RO',
-  'SE',
-  'SI',
-  'SK',
-  'ES',
-  'CH',
-];
-
-export const LEGACY_SHIPPING_ZONES = [
-  { title: 'UK', amount: 0, currency: 'GBP', countries: ['GB'] },
-  { title: 'Europe', amount: 15, currency: 'GBP', countries: LEGACY_EU_COUNTRIES },
-  { title: 'Worldwide', amount: 25, currency: 'GBP', countries: [] },
-];
-
-/**
- * shippingSelection.ts shipsToCountry: no `country` tag means worldwide.
- * Codes are compared as alpha-2; anything else never matches (fail closed).
- * An unknown destination only matches unrestricted options.
- */
+/** An option must explicitly cover the destination. */
 export function shipsToCountry(countries, countryCode) {
-  if (countries.length === 0) return true;
-  if (!countryCode) return false;
-  return countries.some((c) => typeof c === 'string' && c.trim().toUpperCase() === countryCode);
+  const code = toAlpha2(countryCode);
+  return !!code && countries.some((c) => toAlpha2(c) === code);
 }
 
 /** All values of an option event's `country` tags (one multi-value tag or several). */
@@ -149,7 +96,8 @@ export function buildVerifiedCatalog(events, merchantPubkey) {
     if (!d) continue;
     const coord = `${event.kind}:${event.pubkey}:${d}`;
     const existing = newest.get(coord);
-    if (existing && existing.created_at >= event.created_at) continue;
+    if (existing && (existing.created_at > event.created_at ||
+        (existing.created_at === event.created_at && existing.id <= event.id))) continue;
     // Signature last, after the cheap filters, so relay junk costs nothing.
     if (!isSignedEvent(event)) continue;
     newest.set(coord, event);
@@ -181,11 +129,15 @@ export function parseListingPrice(event) {
   return { amount, currency: priceTag[2] || 'USD' };
 }
 
-/** productUtils.ts parseShippingOptionEvent price: needs d, title, price; currency defaults to USD. */
+/** Keep the invoice rules in sync with productUtils.ts parseShippingOptionEvent. */
 export function parseShippingOptionPrice(event) {
-  const priceTag = event.tags.find((t) => t[0] === 'price');
-  if (!firstTagValue(event, 'd') || !firstTagValue(event, 'title') || !priceTag) return null;
-  return { amount: priceTag[1] || '0', currency: priceTag[2] || 'USD' };
+  if (event?.kind !== SHIPPING_OPTION_KIND || !firstTagValue(event, 'd')?.trim() ||
+      !firstTagValue(event, 'title')?.trim() || !optionCountries(event).length) return null;
+  const price = event.tags.find((t) => t[0] === 'price');
+  if (!price?.[2]?.trim() || !/^\d+(\.\d+)?$/.test(price[1]) || !Number.isFinite(Number(price[1]))) {
+    return null;
+  }
+  return { amount: Number(price[1]), currency: price[2].trim().toUpperCase() };
 }
 
 /**
@@ -247,13 +199,8 @@ export function needsExchangeRates(order, catalog) {
     const price = event && parseListingPrice(event);
     if (price) currencies.push(price.currency);
   }
-  for (const event of catalog.shippingOptions.values()) {
-    const price = parseShippingOptionPrice(event);
-    if (price) currencies.push(price.currency);
-  }
-  if (catalog.shippingOptions.size === 0) {
-    currencies.push(...LEGACY_SHIPPING_ZONES.map((zone) => zone.currency));
-  }
+  const postage = parseShippingOptionPrice(catalog.shippingOptions.get(order.shippingRef));
+  if (postage) currencies.push(postage.currency);
   return currencies.some((currency) => !isBitcoinCurrency(currency));
 }
 
@@ -269,7 +216,7 @@ const reject = (reason) => ({ ok: false, reason });
  *   - an item ref isn't "30402:<merchant>:<d>" (wrong author), isn't in the
  *     verified catalog (unknown, forged or deleted item) or has no valid price
  *   - the shipping ref isn't a verified merchant option the cart may use, or
- *     no shipping method was chosen although the merchant offers some
+ *     no shipping method was chosen
  *   - the total is outside 1..MAX_ORDER_SATS
  *   - the buyer's amount differs from ours (beyond the fiat tolerance)
  *
@@ -316,57 +263,29 @@ export function priceOrder(order, catalog, { merchantPubkey, merchantName = 'Rob
     if (!isBitcoinCurrency(currency)) itemsFiatSats += sats;
   }
 
-  // Shipping candidates, as the checkout offers them: the options the ordered
-  // products reference, else every merchant option, else the legacy zones.
-  const refs = collectShippingRefs(listingEvents);
-  const usable = [...catalog.shippingOptions.keys()].filter((ref) =>
-    parseShippingOptionPrice(catalog.shippingOptions.get(ref))
+  if (!order.shippingRef) return reject('no shipping method was chosen');
+  const method = catalog.shippingOptions.get(order.shippingRef);
+  const price = parseShippingOptionPrice(method);
+  // Never infer permission to use a method from a missing product tag.
+  const allowed = listingEvents.every((event) =>
+    event.tags.some(([name, ref]) => name === 'shipping_option' && ref === order.shippingRef)
   );
-  const referenced = usable.filter((ref) => refs.has(ref));
-  const allowed = referenced.length > 0 ? referenced : usable;
-
-  /** @type {Array<{ sats: number, fiatSats: number }>} */
-  let shippingCandidates;
+  if (!price || !allowed) {
+    return reject('the chosen shipping method is not available for these items');
+  }
   const country = destinationCountry(order);
-  if (order.shippingRef) {
-    if (!allowed.includes(order.shippingRef)) {
-      return reject('the chosen shipping method is not available for these items');
-    }
-    if (!shipsToCountry(optionCountries(catalog.shippingOptions.get(order.shippingRef)), country)) {
-      return reject(
-        country
-          ? 'the chosen shipping method does not deliver to the ship-to country'
-          : "we couldn't tell which country the order ships to"
-      );
-    }
-    const price = parseShippingOptionPrice(catalog.shippingOptions.get(order.shippingRef));
-    // shippingSelection.ts shippingCostFor: base + the product's extra cost.
-    const cost = floatOrZero(price.amount) + floatOrZero(refs.get(order.shippingRef));
-    if (cost < 0) return reject('the chosen shipping method has an invalid price');
-    // useGammaCheckout: `shippingCost ? convertToSats(...) : 0`.
-    const sats = cost ? convertToSats(cost, price.currency, rates) : 0;
-    shippingCandidates = [{ sats, fiatSats: isBitcoinCurrency(price.currency) ? 0 : sats }];
-  } else if (allowed.length > 0) {
-    return reject('no shipping method was chosen');
-  } else {
-    shippingCandidates = LEGACY_SHIPPING_ZONES.filter((zone) =>
-      shipsToCountry(zone.countries, country)
-    ).map((zone) => {
-      const sats = zone.amount ? convertToSats(zone.amount, zone.currency, rates) : 0;
-      return { sats, fiatSats: isBitcoinCurrency(zone.currency) ? 0 : sats };
-    });
+  if (!shipsToCountry(optionCountries(method), country)) {
+    return reject(
+      country
+        ? 'the chosen shipping method does not deliver to the ship-to country'
+        : "we couldn't tell which country the order ships to"
+    );
   }
-
-  // Pick the candidate closest to what the buyer stated (only the legacy
-  // zones ever give more than one), then check it against the tolerance.
-  let best = null;
-  for (const candidate of shippingCandidates) {
-    const totalSats = itemsSats + candidate.sats;
-    const diff = Math.abs(order.amount - totalSats);
-    if (!best || diff < best.diff) best = { ...candidate, totalSats, diff };
-  }
-
-  const { totalSats } = best;
+  const cost = price.amount + floatOrZero(collectShippingRefs(listingEvents).get(order.shippingRef));
+  if (cost < 0) return reject('the chosen shipping method has an invalid price');
+  const shippingSats = cost ? convertToSats(cost, price.currency, rates) : 0;
+  const shippingFiatSats = isBitcoinCurrency(price.currency) ? 0 : shippingSats;
+  const totalSats = itemsSats + shippingSats;
   if (!Number.isSafeInteger(totalSats) || totalSats <= 0 || totalSats > MAX_ORDER_SATS) {
     return reject('the order total is outside the range we can invoice');
   }
@@ -375,12 +294,12 @@ export function priceOrder(order, catalog, { merchantPubkey, merchantName = 'Rob
   // a surprise: refuse when our invoice would be well above what they saw.
   // A higher stated amount (e.g. the website's offline fallback rate) is fine,
   // up to a sanity bound.
-  const tolerance = Math.ceil((itemsFiatSats + best.fiatSats) * FIAT_RATE_TOLERANCE);
+  const tolerance = Math.ceil((itemsFiatSats + shippingFiatSats) * FIAT_RATE_TOLERANCE);
   if (totalSats - order.amount > tolerance || order.amount > totalSats * MAX_OVERSTATEMENT) {
     return reject(
       `the order amount (${order.amount.toLocaleString('en-GB')} sats) does not match the current price (${totalSats.toLocaleString('en-GB')} sats)`
     );
   }
 
-  return { ok: true, totalSats, itemsSats, shippingSats: best.sats };
+  return { ok: true, totalSats, itemsSats, shippingSats };
 }

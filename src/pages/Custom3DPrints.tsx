@@ -15,9 +15,15 @@ import {
   Send,
   Trash2,
 } from 'lucide-react';
-import { CountryCombobox } from '@/components/checkout/CountryCombobox';
-import { useMerchantShippingOptions } from '@/hooks/useMerchantShippingOptions';
-import { postageOptions, postageLabel, deliveredTotal, type Postage } from '@/lib/print/postage';
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select';
+import { usePrintPostage } from '@/hooks/usePrintPostage';
+import { postageLabel, deliveredTotal, type Postage } from '@/lib/print/postage';
 import { Header } from '@/components/Header';
 import { Footer } from '@/components/Footer';
 import { Button } from '@/components/ui/button';
@@ -78,14 +84,12 @@ function PrintWorkspace() {
   const [infill, setInfill] = useState(15);
   const [notes, setNotes] = useState('');
   const [email, setEmail] = useState('');
-  const [country, setCountry] = useState('');
   const [methodId, setMethodId] = useState('');
   const [submittedPostage, setSubmittedPostage] = useState<Postage>();
-  const shipping = useMerchantShippingOptions(!!country);
-  const rates = postageOptions(shipping.data ?? [], country);
-  const method = submittedPostage
-    ? submittedPostage.method
-    : rates.find((rate) => rate.id === methodId);
+  const shipping = usePrintPostage();
+  const rates = shipping.data ?? [];
+  const selected = rates.find((rate) => rate.id === methodId);
+  const method = submittedPostage ? submittedPostage.method : selected;
   const [loading, setLoading] = useState(false);
   const [drag, setDrag] = useState(false);
   const [fileError, setFileError] = useState('');
@@ -105,7 +109,6 @@ function PrintWorkspace() {
 
   function loadProject(project?: Project) {
     setSent('');
-    setCountry('');
     setMethodId('');
     setSubmittedPostage(undefined);
     setSaved(project);
@@ -144,7 +147,7 @@ function PrintWorkspace() {
     let deliver = pending?.send;
     try {
       if (!deliver) {
-        const postage = { country, method };
+        const postage = { method };
         setSubmittedPostage(postage);
         deliver = await prepareRequest(
           nostr,
@@ -451,46 +454,49 @@ function PrintWorkspace() {
             </p>
             <div className="border-t pt-4 space-y-3">
               <div className="space-y-1.5">
-                <Label htmlFor="print-country">Postage destination (optional)</Label>
-                <CountryCombobox
-                  id="print-country"
-                  value={country}
-                  disabled={locked}
-                  onChange={(code) => {
-                    setCountry(code);
-                    setMethodId('');
-                  }}
-                />
-              </div>
-              {country &&
-                (locked ? (
+                <div className="flex items-center justify-between">
+                  <Label htmlFor="print-postage">Postage (optional)</Label>
+                  {!locked && method && (
+                    <button
+                      type="button"
+                      aria-label="Clear postage"
+                      className="text-sm underline underline-offset-4"
+                      onClick={() => setMethodId('')}
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
+                {locked ? (
                   <p className="text-sm">
                     {method ? postageLabel(method) : 'Isaac will confirm postage.'}
                   </p>
                 ) : rates.length ? (
-                  <div className="space-y-1.5">
-                    <Label htmlFor="print-postage">Delivery method</Label>
-                    <select
-                      id="print-postage"
-                      value={method?.id ?? ''}
-                      onChange={(e) => setMethodId(e.target.value)}
-                      className="w-full h-10 rounded-md border bg-background px-2 text-sm"
-                    >
-                      <option value="">Ask Isaac to confirm postage</option>
-                      {rates.map((rate) => (
-                        <option key={rate.id} value={rate.id}>
-                          {postageLabel(rate)}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
+                  <>
+                    <Select value={selected?.id ?? ''} onValueChange={setMethodId}>
+                      <SelectTrigger id="print-postage">
+                        <SelectValue placeholder="Select postage" />
+                      </SelectTrigger>
+                      <SelectContent position="popper">
+                        {rates.map((rate) => (
+                          <SelectItem key={rate.id} value={rate.id}>
+                            {postageLabel(rate)}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                    {selected?.description && (
+                      <p className="text-sm text-muted-foreground">{selected.description}</p>
+                    )}
+                  </>
                 ) : (
                   <p role="status" className="text-sm text-muted-foreground">
                     {shipping.isLoading
                       ? 'Checking postage…'
-                      : 'No published rate for this destination. Isaac will confirm postage.'}
+                      : 'Postage options are unavailable. Isaac will confirm the cost.'}
                   </p>
-                ))}
+                )}
+              </div>
               {method && quote?.fits && (
                 <div
                   aria-live="polite"

@@ -29,7 +29,16 @@ export function parseShippingOptionEvent(
   const title = event.tags.find(([name]) => name === 'title')?.[1];
   const priceTag = event.tags.find(([name]) => name === 'price');
 
-  if (!d || !title || !priceTag) return null;
+  // A missing or malformed price must never become free postage.
+  if (
+    event.kind !== 30406 ||
+    !d?.trim() ||
+    !title?.trim() ||
+    !priceTag?.[2]?.trim() ||
+    !/^\d+(\.\d+)?$/.test(priceTag[1]) ||
+    !Number.isFinite(Number(priceTag[1]))
+  )
+    return null;
 
   // Gamma encodes destinations as a single multi-value tag
   // (`["country", "GB", "IE"]`), but some publishers emit one tag per code.
@@ -39,6 +48,8 @@ export function parseShippingOptionEvent(
     .filter(([name]) => name === 'country')
     .flatMap(([, ...codes]) => codes)
     .filter(Boolean);
+
+  if (!countries.length) return null;
 
   const regions = event.tags
     .filter(([name]) => name === 'region')
@@ -53,8 +64,8 @@ export function parseShippingOptionEvent(
     id: d,
     title,
     price: {
-      amount: priceTag[1] || '0',
-      currency: priceTag[2] || 'USD',
+      amount: priceTag[1],
+      currency: normalizeCurrency(priceTag[2]),
     },
     countries,
     regions,

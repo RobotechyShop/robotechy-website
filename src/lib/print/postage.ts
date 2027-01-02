@@ -1,28 +1,48 @@
 import type { NostrEvent } from '@nostrify/nostrify';
-import { formatPrice, parseShippingOptionEvent, type ShippingOptionData } from '@/lib/productUtils';
-import { filterShippingOptions, shippingCostFor } from '@/lib/shippingSelection';
+import {
+  formatPrice,
+  parseProductEvent,
+  parseShippingOptionEvent,
+  type ShippingOptionData,
+} from '@/lib/productUtils';
+import { PRODUCT_KIND, SHIPPING_OPTION_KIND } from '@/lib/productAdmin';
+import { shippingCostFor, shippingOptionRef } from '@/lib/shippingSelection';
+import { decodeMerchantPubkey, MERCHANT_PUBKEY, PRODUCTION_MERCHANT_NPUB } from '@/lib/merchant';
 import type { estimate } from './estimate';
 
+// Test releases may preview the public shop's rates without changing where
+// requests are sent or whose products, orders and owner tools are accessible.
+export function printPostageAuthor() {
+  return import.meta.env.VITE_TEST_MODE === 'true' &&
+    import.meta.env.VITE_PREVIEW_SHOP_POSTAGE === 'true'
+    ? decodeMerchantPubkey(PRODUCTION_MERCHANT_NPUB)
+    : MERCHANT_PUBKEY;
+}
+
 export interface Postage {
-  country: string;
   method?: ShippingOptionData;
 }
 
-export function postageOptions(events: NostrEvent[], country: string) {
-  if (!country) return [];
-  const options = events.flatMap((event) => {
-    const price = event.tags.find(([name]) => name === 'price');
-    // Missing prices in older listings must not imply free delivery.
-    if (
-      !price?.[2]?.trim() ||
-      !/^\d+(\.\d+)?$/.test(price[1]) ||
-      !Number.isFinite(Number(price[1]))
-    )
-      return [];
-    const option = parseShippingOptionEvent(event);
-    return option ? [option] : [];
-  });
-  return filterShippingOptions(options, country);
+// The shop also publishes online delivery as a standard service. Use the
+// methods assigned to its physical products, regardless of name or price.
+export function postageOptions(events: NostrEvent[], author: string) {
+  const physicalRefs = new Set<string>();
+  for (const event of events) {
+    if (event.kind !== PRODUCT_KIND || event.pubkey !== author) continue;
+    const listing = parseProductEvent(event);
+    if (listing?.type?.format !== 'physical') continue;
+    if (listing.visibility && listing.visibility !== 'on-sale') continue;
+    for (const ref of listing.shippingOptions) physicalRefs.add(ref);
+  }
+  return events
+    .flatMap((event) => {
+      if (event.kind !== SHIPPING_OPTION_KIND || event.pubkey !== author) return [];
+      const option = parseShippingOptionEvent(event);
+      return option && physicalRefs.has(shippingOptionRef(option))
+        ? [{ ...option, description: event.content.trim() }]
+        : [];
+    })
+    .sort((a, b) => a.title.localeCompare(b.title));
 }
 
 function postageCost(method: ShippingOptionData) {

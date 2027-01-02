@@ -68,6 +68,8 @@ export interface ProductFormData {
   stock?: string;
   productType?: ProductFormatType;
   medium?: ProductMedium;
+  /** Selected Gamma option addresses. Omission preserves existing tags for non-form edits. */
+  shippingRefs?: string[];
   location?: string;
   /** Free-text `t` categories. */
   categories: string[];
@@ -109,6 +111,13 @@ export function validateProductForm(data: ProductFormData): string[] {
     errors.push('Price must be a non-negative number.');
   }
   if (!data.priceCurrency?.trim()) errors.push('Currency is required.');
+  if (
+    data.medium === 'physical' &&
+    data.visibility !== 'hidden' &&
+    data.shippingRefs?.length === 0
+  ) {
+    errors.push('Select at least one postage option for a physical product.');
+  }
   for (const url of data.images) {
     if (url.trim() && !/^https?:\/\//i.test(url.trim())) {
       errors.push(`Image URL must start with http(s): "${url}"`);
@@ -176,12 +185,13 @@ export function buildProductEvent(
 
   tags.push(['published_at', publishedAt]);
 
-  // Preserve tags the form does not manage (spec, weight, dim, g, a, shipping_option, ...).
-  if (existing) {
-    for (const tag of existing.tags) {
-      if (!MANAGED_PRODUCT_TAGS.has(tag[0])) tags.push(tag);
-    }
+  // Keep the complete tag for a retained method, including any surcharge.
+  const selected = data.shippingRefs && new Set(data.shippingRefs);
+  for (const tag of existing?.tags ?? []) {
+    if (tag[0] === 'shipping_option' && selected && !selected.delete(tag[1])) continue;
+    if (!MANAGED_PRODUCT_TAGS.has(tag[0])) tags.push(tag);
   }
+  for (const ref of selected ?? []) tags.push(['shipping_option', ref]);
 
   return {
     kind: PRODUCT_KIND,
@@ -432,6 +442,9 @@ export function productEventToFormData(event: NostrEvent): ProductFormData {
     stock: get('stock') || '',
     productType: (typeTag?.[1] as ProductFormatType) || 'simple',
     medium: (typeTag?.[2] as ProductMedium) || 'physical',
+    shippingRefs: event.tags
+      .filter(([name, ref]) => name === 'shipping_option' && ref)
+      .map(([, ref]) => ref),
     location: get('location') || '',
     categories: event.tags.filter(([n]) => n === 't').map(([, t]) => t),
   };

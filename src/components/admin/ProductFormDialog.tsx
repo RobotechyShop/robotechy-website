@@ -31,7 +31,14 @@ import {
   type ProductFormData,
   type ProductVisibility,
 } from '@/lib/productAdmin';
-import { getCurrencyOptions } from '@/lib/productUtils';
+import {
+  getCurrencyOptions,
+  formatPriceFromTag,
+  parseShippingOptionEvent,
+} from '@/lib/productUtils';
+import { shippingOptionRef } from '@/lib/shippingSelection';
+import { useMerchantShippingOptions } from '@/hooks/useMerchantShippingOptions';
+import { Checkbox } from '@/components/ui/checkbox';
 import { PRODUCT_LOCATIONS } from '@/lib/productLocations';
 
 interface ProductFormDialogProps {
@@ -64,6 +71,7 @@ const EMPTY_FORM: ProductFormData = {
   stock: '',
   productType: 'simple',
   medium: 'physical',
+  shippingRefs: [],
   location: '',
   categories: [],
 };
@@ -112,6 +120,22 @@ export function ProductFormDialog({ open, onOpenChange, event }: ProductFormDial
   const { mutateAsync: uploadFile, isPending: isUploading } = useUploadFile();
 
   const [form, setForm] = useState<ProductFormData>(EMPTY_FORM);
+  const shipping = useMerchantShippingOptions(open);
+  const methods = (shipping.data ?? []).flatMap((item) => {
+    const option = parseShippingOptionEvent(item);
+    return option
+      ? [
+          {
+            ref: shippingOptionRef(option),
+            free: Number(option.price.amount) === 0,
+            label: option.title + ' · ' + formatPriceFromTag(option.price),
+          },
+        ]
+      : [];
+  });
+  const selected = form.shippingRefs ?? [];
+  const waitingForPostage = shipping.isFetching || shipping.isPlaceholderData;
+  const postageUnavailable = waitingForPostage || shipping.isError || !methods.length;
   const [categoryInput, setCategoryInput] = useState('');
 
   // Reset the form whenever the dialog opens (edit -> hydrate, create -> blank).
@@ -172,13 +196,45 @@ export function ProductFormDialog({ open, onOpenChange, event }: ProductFormDial
   }, [form.location]);
 
   const handleSubmit = async () => {
+    const current = methods.filter(({ ref }) => selected.includes(ref));
     const errors = validateProductForm(form);
+    if (form.visibility !== 'hidden' && (postageUnavailable || !current.length)) {
+      errors.push('Select a currently published postage option or save this product as hidden.');
+    }
     if (errors.length > 0) {
       toast({ title: 'Please fix the form', description: errors[0], variant: 'destructive' });
       return;
     }
+    // A partial relay response must never silently remove the owner's choices.
+    if (
+      form.visibility !== 'hidden' &&
+      selected.some((ref) => !methods.some((method) => method.ref === ref)) &&
+      !window.confirm(
+        'Some saved postage options are unavailable. Remove them from this product? Cancel to retry later.'
+      )
+    )
+      return;
+    const freeMethods = current.filter((method) => method.free);
+    if (
+      form.visibility !== 'hidden' &&
+      form.medium === 'physical' &&
+      freeMethods.length &&
+      !window.confirm(
+        'Confirm free postage for this physical item using ' +
+          freeMethods.map((method) => method.label).join(', ') +
+          '?'
+      )
+    )
+      return;
     try {
-      await saveProduct.mutateAsync({ data: form, existing: event });
+      await saveProduct.mutateAsync({
+        data: {
+          ...form,
+          shippingRefs:
+            form.visibility === 'hidden' ? selected : current.map((method) => method.ref),
+        },
+        existing: event,
+      });
       toast({
         title: isEdit ? 'Product updated' : 'Product published',
         description: `"${form.title}" was published to Nostr.`,
@@ -413,6 +469,43 @@ export function ProductFormDialog({ open, onOpenChange, event }: ProductFormDial
               </Select>
             </div>
           </div>
+          <fieldset className="space-y-2">
+            <legend className="text-sm font-medium">Postage options</legend>
+            <p className="text-sm text-muted-foreground">
+              Choose the methods available for this product. Only select online delivery for digital
+              items.
+            </p>
+            {waitingForPostage ? (
+              <p className="text-sm">Loading postage options…</p>
+            ) : (
+              postageUnavailable && (
+                <div role="status" className="text-sm space-y-2">
+                  <p>
+                    Postage options are unavailable. You can still save this product as hidden and
+                    keep its postage selections.
+                  </p>
+                  <Button type="button" variant="outline" onClick={() => void shipping.refetch()}>
+                    Retry postage
+                  </Button>
+                </div>
+              )
+            )}
+            {methods.map(({ ref, label }) => (
+              <label key={ref} className="flex items-center gap-2 text-sm">
+                <Checkbox
+                  disabled={postageUnavailable}
+                  checked={selected.includes(ref)}
+                  onCheckedChange={(checked) =>
+                    set(
+                      'shippingRefs',
+                      checked ? [...selected, ref] : selected.filter((value) => value !== ref)
+                    )
+                  }
+                />
+                {label}
+              </label>
+            ))}
+          </fieldset>
         </div>
 
         <DialogFooter>
@@ -421,7 +514,7 @@ export function ProductFormDialog({ open, onOpenChange, event }: ProductFormDial
           </Button>
           <Button
             onClick={handleSubmit}
-            disabled={saveProduct.isPending}
+            disabled={saveProduct.isPending || (form.visibility !== 'hidden' && postageUnavailable)}
             className="bg-robotechy-green text-black hover:bg-robotechy-green/90"
           >
             {saveProduct.isPending && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}

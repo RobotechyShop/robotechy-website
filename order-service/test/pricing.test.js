@@ -19,6 +19,7 @@ import { parseOrderEvent, parseSatAmount, MAX_ORDER_SATS } from '../lib/orderPar
 import {
   listing,
   merchantPk,
+  merchantSk,
   orderRumor,
   RATES,
   ref,
@@ -134,7 +135,7 @@ test('the newest signed version of a listing sets the price', () => {
   const events = [
     listing('gizmo', ['1.00', 'GBP'], { shipping: [[UK]], createdAt: 10 }),
     listing('gizmo', ['8.00', 'GBP'], { shipping: [[UK]], createdAt: 20 }),
-    shippingOption('ship-uk', ['5.00', 'GBP']),
+    shippingOption('ship-uk', ['5.00', 'GBP'], { countries: ['GB'] }),
   ];
   const result = price(
     { amount: 10_000 + 6_250, items: [[ref('gizmo'), '1']] },
@@ -182,21 +183,43 @@ test('shipping: no method chosen while the merchant offers some is rejected', ()
   assert.match(result.reason, /no shipping method/);
 });
 
-test("shipping: with no published options the website's legacy zones apply", () => {
-  const events = [listing('medallion', ['60.00', 'GBP'])];
-  const catalog = shopCatalog(events);
-  // Europe zone, 15 GBP.
-  const europe = price(
-    { amount: 75_000 + 18_750, shipping: null, country: 'FR', address: 'x, France' },
-    catalog
+test('shipping: no unreferenced fallback rate is accepted, even if the amount matches', () => {
+  const catalog = shopCatalog([listing('medallion', ['60.00', 'GBP'])]);
+  for (const [country, amount] of [['GB', 75000], ['FR', 93750], ['US', 106250]]) {
+    assert.match(price({ country, amount, shipping: null }, catalog).reason, /no shipping method/);
+  }
+});
+
+test('shipping: only explicitly priced methods that cover the destination can be free', () => {
+  const product = listing('medallion', ['60.00', 'GBP'], { shipping: [[UK]] });
+  const check = (value, countries = ['GB']) => price(
+    { amount: 75000 }, shopCatalog([product, shippingOption('ship-uk', value, { countries })])
   );
-  assert.equal(europe.ok, true);
-  assert.equal(europe.totalSats, 93_750);
-  // No country: only the unrestricted Worldwide zone (25 GBP) qualifies, and an
-  // overstated amount is invoiced at our total.
-  const world = price({ amount: 200_000, shipping: null }, catalog);
-  assert.equal(world.ok, true);
-  assert.equal(world.totalSats, 75_000 + 31_250);
+  assert.equal(check(['0', 'GBP']).shippingSats, 0);
+  for (const value of [[''], ['0'], ['oops', 'GBP'], ['-1', 'GBP'], ['', 'GBP']]) {
+    assert.equal(check(value).ok, false);
+  }
+  assert.equal(check(['0', 'GBP'], []).ok, false);
+});
+
+test('a physical listing without methods cannot claim an unrelated free delivery option', () => {
+  const product = listing('medallion', ['60.00', 'GBP']);
+  const physical = finalizeEvent({
+    kind: product.kind, created_at: product.created_at, content: product.content,
+    tags: [...product.tags, ['type', 'simple', 'physical']],
+  }, merchantSk);
+  for (const item of [physical, product]) {
+    const catalog = shopCatalog([item, shippingOption('ship-uk', ['0', 'GBP'], { countries: ['GB'] })]);
+    assert.match(price({ amount: 75000 }, catalog).reason, /not available/);
+  }
+});
+
+test('shipping: missing product references never allow an unrelated published method', () => {
+  const catalog = shopCatalog([
+    listing('medallion', ['60.00', 'GBP'], { shipping: [[WORLD]] }),
+    shippingOption('ship-uk', ['5.00', 'GBP'], { countries: ['GB'] }),
+  ]);
+  assert.match(price({ amount: MEDALLION_UK }, catalog).reason, /not available/);
 });
 
 test('the amount check is one-sided: overstated amounts pass, up to a bound', () => {
@@ -291,13 +314,13 @@ test('without a country tag, an English address country is used; otherwise only 
   assert.equal(price({ amount: MEDALLION_UK, country: 'GB', address: 'x, Royaume-Uni' }).ok, true);
 });
 
-test('legacy zones are filtered by country too (no free UK zone for a US buyer)', () => {
-  const catalog = shopCatalog([listing('medallion', ['60.00', 'GBP'])]);
-  const us = { shipping: null, country: 'US', address: 'x, United States' };
-  assert.equal(price({ ...us, amount: 75_000 }, catalog).ok, false, 'UK zone (0 GBP) not allowed');
-  const worldwide = price({ ...us, amount: 75_000 + 31_250 }, catalog);
-  assert.equal(worldwide.ok, true);
-  assert.equal(worldwide.totalSats, 106_250);
+test('a chosen method must be offered by every restricted item in a mixed cart', () => {
+  const result = price({
+    amount: 95850,
+    items: [[ref('medallion'), '1'], [ref('sats-sticker'), '1']],
+    country: 'US', address: 'x, United States', shipping: WORLD,
+  });
+  assert.match(result.reason, /not available/);
 });
 
 test('direct pricing callers can still supply a legacy country in the address', () => {

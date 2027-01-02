@@ -1,5 +1,5 @@
 import type { NostrEvent } from '@nostrify/nostrify';
-import type { ShippingOptionData } from '@/lib/productUtils';
+import { parseShippingOptionEvent, type ShippingOptionData } from '@/lib/productUtils';
 import { toAlpha2 } from '@/lib/countries';
 
 /**
@@ -10,15 +10,12 @@ import { toAlpha2 } from '@/lib/countries';
 
 /**
  * Does a shipping option cover the given ship-to country?
- * Per the Gamma spec, `country` tags carry ISO 3166-1 alpha-2 codes; an option
- * with NO country restriction is treated as worldwide. Real events in the wild
+ * Per the Gamma spec, `country` tags carry ISO 3166-1 alpha-2 codes.
+ * Real events in the wild
  * (including this shop's own older options) carry alpha-3 codes ("GBR"), so
  * every code is normalised to alpha-2 before comparing.
  */
 export function shipsToCountry(option: ShippingOptionData, countryCode: string): boolean {
-  if (!option.countries || option.countries.length === 0) {
-    return true; // no restriction -> worldwide
-  }
   const code = toAlpha2(countryCode);
   if (!code) return false;
   return option.countries.some((c) => toAlpha2(c) === code);
@@ -101,4 +98,23 @@ export function collectCartShippingRefs(events: NostrEvent[]): ProductShippingRe
     }
   }
   return Array.from(byRef.values());
+}
+
+/** Only a method explicitly offered by every item can cover the order. */
+export function cartShippingOptions(
+  listings: NostrEvent[],
+  methods: NostrEvent[]
+): ShippingOptionData[] {
+  if (!listings.length) return [];
+  const restrictions = listings.map(productShippingRefs);
+  const extras = new Map(
+    collectCartShippingRefs(listings).map(({ ref, extraCost }) => [ref, extraCost])
+  );
+  return methods.flatMap((event) => {
+    const option = parseShippingOptionEvent(event);
+    if (!option) return [];
+    const ref = shippingOptionRef(option);
+    if (!restrictions.every((refs) => refs.some((item) => item.ref === ref))) return [];
+    return [{ ...option, extraCost: extras.get(ref) }];
+  });
 }
