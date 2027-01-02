@@ -1,9 +1,9 @@
 name: PR Lint
 
 on:
+  # Stacked PRs must pass the same checks before their base branch merges.
   pull_request:
     types: [opened, edited, reopened, synchronize]
-    branches: [main]
 
 permissions:
   pull-requests: read

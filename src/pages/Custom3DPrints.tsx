@@ -606,6 +606,7 @@ function PrintWorkspace() {
                           : 'Request a quote'}
                   </Button>
                   <p className="text-xs text-center text-muted-foreground">
+                    {model && 'Includes the STL, print settings and a preview when available. '}
                     Encrypted via NIP-17 ·{' '}
                     {user ? 'Sent from your Nostr account' : 'Sent as a guest'}
                   </p>

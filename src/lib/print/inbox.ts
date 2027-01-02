@@ -1,3 +1,4 @@
+import { printAttachment } from './preview';
 import type { NostrEvent } from '@nostrify/nostrify';
 import { getEventHash } from 'nostr-tools';
 import type { DMContextType } from '@/contexts/DMContext';
@@ -17,6 +18,7 @@ export interface SharedPrint {
   filament?: Filament;
   infill?: number;
   guest?: string;
+  awaitingFile?: boolean;
 }
 
 function tag(event: NostrEvent, key: string) {
@@ -54,8 +56,12 @@ export function printFolders(messages: DMContextType['messages'], account: strin
       if (!managing || !matches(event, partner, account)) continue;
       if (event.kind === 15) {
         if (tag(event, 'file-type') !== 'model/stl') continue;
+        if (new Set(event.tags.map(([key]) => key)).size !== event.tags.length) continue;
         const parent = tag(event, 'e');
-        if (parent) attachments.set(parent, event);
+        if (!/^[a-f0-9]{64}$/.test(parent)) continue;
+        attachments.set(parent + ':' + tag(event, 'x'), event);
+        attachments.set(parent, event);
+        continue;
       }
       events.set(event.id, event);
     }
@@ -73,12 +79,18 @@ export function printFolders(messages: DMContextType['messages'], account: strin
           event.content.startsWith('Custom 3D print · Please confirm pricing\n'))
       ) {
         const guest = event.content.split('\n')[1]?.match(/^Guest · Reply by email to (.+)$/)?.[1];
+        const digest = tag(event, 'model-x');
+        const file = attachments.get(digest ? event.id + ':' + digest : event.id);
+        const settings = file && printAttachment(file);
         items.push({
           ...base,
           type: 'Print request',
           notes: event.content,
           guest,
-          file: attachments.get(event.id),
+          file,
+          awaitingFile: !!digest && !file,
+          filament: settings?.filament,
+          infill: settings?.infill,
         });
         continue;
       }
@@ -104,6 +116,8 @@ export function sharedRow(item: SharedPrint) {
       ? filamentName(item.filament) + ' · ' + item.infill + '% infill'
       : item.file
         ? 'STL'
-        : 'Design brief',
+        : item.awaitingFile
+          ? 'Waiting for project file'
+          : 'Design brief',
   };
 }

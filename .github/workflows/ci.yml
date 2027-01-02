@@ -1,14 +1,17 @@
 name: CI
 
 on:
+  # Stacked PRs must pass the same checks before their base branch merges.
   pull_request:
-    branches: [main]
   push:
     branches: [main]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
+
+permissions:
+  contents: read
 
 jobs:
   lint:

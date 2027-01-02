@@ -15,10 +15,13 @@ name: Coverage
 # future PR can switch to the vs-main diff.
 
 on:
+  # Stacked PRs must pass the same checks before their base branch merges.
   pull_request:
-    branches: [main]
   push:
     branches: [main]
+
+permissions:
+  contents: read
 
 jobs:
   coverage:

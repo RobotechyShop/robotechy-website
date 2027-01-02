@@ -1,3 +1,4 @@
+import { printAttachment } from '@/lib/print/preview';
 import { useState } from 'react';
 import type { NostrEvent } from '@nostrify/nostrify';
 import { Download } from 'lucide-react';
@@ -16,9 +17,11 @@ export function ModelDownload({
 }) {
   const [busy, setBusy] = useState<Format>();
   const [failed, setFailed] = useState(false);
+  const attachment = printAttachment(event);
+  const source = attachment ?? project;
   const settings =
-    project?.filament && project.infill !== undefined
-      ? { filament: filamentName(project.filament), infill: project.infill }
+    source?.filament && source.infill !== undefined
+      ? { filament: filamentName(source.filament), infill: source.infill }
       : undefined;
   async function download(format: Format) {
     if (busy || (!settings && format === '3MF')) return;
@@ -35,6 +38,15 @@ export function ModelDownload({
   }
   return (
     <div className="min-w-0 space-y-1">
+      {attachment?.preview && (
+        <img
+          className="mb-2 rounded-lg w-full max-w-64"
+          width={256}
+          height={192}
+          src={attachment.preview}
+          alt="Submitted 3D model preview"
+        />
+      )}
       <div className="flex flex-wrap gap-2">
         <Button
           type="button"

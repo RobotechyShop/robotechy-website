@@ -51,13 +51,32 @@ export async function prepareRequest(
   if (notes.trim()) lines.push('', notes.trim());
 
   return prepareDelivery(nostr, user, printOwner(), async (rumor) => {
+    const file = model && (await uploadModel(model, upload));
+    const digest = file?.tags.find(([key]) => key === 'x')?.[1];
     const summary = rumor(14, lines.join('\n'), [
       ['title', details.name || 'Custom print'],
       ['t', 'robotechy-print-request'],
+      ...(digest ? [['model-x', digest]] : []),
     ]);
-    if (!model) return [summary];
-    const file = await uploadModel(model, upload);
-    return [summary, rumor(15, file.content, [['e', summary.id, '', 'reply'], ...file.tags])];
+    if (!model || !file) return [summary];
+    const tags = [
+      ['e', summary.id, '', 'reply'],
+      ['t', 'robotechy-print-model'],
+      ['title', 'Print project'],
+      ['filament', filamentName(filament)],
+      ['infill', String(infill)],
+      ...file.tags,
+    ];
+    if (typeof WebGL2RenderingContext !== 'undefined') {
+      try {
+        const { renderPreview } = await import('./renderPreview');
+        const preview = renderPreview(model, filament.colour);
+        if (preview) tags.push(['preview', preview]);
+      } catch {
+        // A missing or busy GPU must not block delivery of the project.
+      }
+    }
+    return [summary, rumor(15, file.content, tags)];
   });
 }
 
