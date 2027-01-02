@@ -134,6 +134,8 @@ export function ProductFormDialog({ open, onOpenChange, event }: ProductFormDial
       : [];
   });
   const selected = form.shippingRefs ?? [];
+  const waitingForPostage = shipping.isFetching || shipping.isPlaceholderData;
+  const postageUnavailable = waitingForPostage || shipping.isError || !methods.length;
   const [categoryInput, setCategoryInput] = useState('');
 
   // Reset the form whenever the dialog opens (edit -> hydrate, create -> blank).
@@ -196,7 +198,7 @@ export function ProductFormDialog({ open, onOpenChange, event }: ProductFormDial
   const handleSubmit = async () => {
     const current = methods.filter(({ ref }) => selected.includes(ref));
     const errors = validateProductForm(form);
-    if (form.visibility !== 'hidden' && !current.length) {
+    if (form.visibility !== 'hidden' && (postageUnavailable || !current.length)) {
       errors.push('Select a currently published postage option or save this product as hidden.');
     }
     if (errors.length > 0) {
@@ -205,6 +207,7 @@ export function ProductFormDialog({ open, onOpenChange, event }: ProductFormDial
     }
     // A partial relay response must never silently remove the owner's choices.
     if (
+      form.visibility !== 'hidden' &&
       selected.some((ref) => !methods.some((method) => method.ref === ref)) &&
       !window.confirm(
         'Some saved postage options are unavailable. Remove them from this product? Cancel to retry later.'
@@ -213,6 +216,7 @@ export function ProductFormDialog({ open, onOpenChange, event }: ProductFormDial
       return;
     const freeMethods = current.filter((method) => method.free);
     if (
+      form.visibility !== 'hidden' &&
       form.medium === 'physical' &&
       freeMethods.length &&
       !window.confirm(
@@ -224,7 +228,11 @@ export function ProductFormDialog({ open, onOpenChange, event }: ProductFormDial
       return;
     try {
       await saveProduct.mutateAsync({
-        data: { ...form, shippingRefs: current.map((method) => method.ref) },
+        data: {
+          ...form,
+          shippingRefs:
+            form.visibility === 'hidden' ? selected : current.map((method) => method.ref),
+        },
         existing: event,
       });
       toast({
@@ -467,18 +475,25 @@ export function ProductFormDialog({ open, onOpenChange, event }: ProductFormDial
               Choose the methods available for this product. Only select online delivery for digital
               items.
             </p>
-            {shipping.isLoading ? (
+            {waitingForPostage ? (
               <p className="text-sm">Loading postage options…</p>
             ) : (
-              !methods.length && (
-                <p className="text-sm">
-                  No methods available. Check Shipping options in the owner toolbar.
-                </p>
+              postageUnavailable && (
+                <div role="status" className="text-sm space-y-2">
+                  <p>
+                    Postage options are unavailable. You can still save this product as hidden and
+                    keep its postage selections.
+                  </p>
+                  <Button type="button" variant="outline" onClick={() => void shipping.refetch()}>
+                    Retry postage
+                  </Button>
+                </div>
               )
             )}
             {methods.map(({ ref, label }) => (
               <label key={ref} className="flex items-center gap-2 text-sm">
                 <Checkbox
+                  disabled={postageUnavailable}
                   checked={selected.includes(ref)}
                   onCheckedChange={(checked) =>
                     set(
@@ -499,7 +514,7 @@ export function ProductFormDialog({ open, onOpenChange, event }: ProductFormDial
           </Button>
           <Button
             onClick={handleSubmit}
-            disabled={saveProduct.isPending || shipping.isLoading || shipping.isError}
+            disabled={saveProduct.isPending || (form.visibility !== 'hidden' && postageUnavailable)}
             className="bg-robotechy-green text-black hover:bg-robotechy-green/90"
           >
             {saveProduct.isPending && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}

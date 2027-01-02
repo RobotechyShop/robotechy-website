@@ -27,6 +27,7 @@ export function useProductAdmin() {
   const invalidateProducts = () => {
     queryClient.invalidateQueries({ queryKey: ['products'] });
     queryClient.invalidateQueries({ queryKey: ['shipping-options', 'custom-prints'] });
+    queryClient.invalidateQueries({ queryKey: ['shipping-options', 'checkout'] });
     queryClient.invalidateQueries({ queryKey: ['product'] });
   };
   const invalidateCollections = () => queryClient.invalidateQueries({ queryKey: ['collections'] });

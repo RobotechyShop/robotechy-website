@@ -25,6 +25,7 @@
  * rates are passed in, so every branch is unit-testable.
  */
 
+import { toAlpha2 } from './countryCodes.js';
 import { isSignedEvent } from './eventArchive.js';
 import { destinationCountry, MAX_ORDER_SATS } from './orderParser.js';
 export { destinationCountry };
@@ -56,8 +57,8 @@ export const MAX_OVERSTATEMENT = 2;
 
 /** An option must explicitly cover the destination. */
 export function shipsToCountry(countries, countryCode) {
-  if (!countryCode) return false;
-  return countries.some((c) => typeof c === 'string' && c.trim().toUpperCase() === countryCode);
+  const code = toAlpha2(countryCode);
+  return !!code && countries.some((c) => toAlpha2(c) === code);
 }
 
 /** All values of an option event's `country` tags (one multi-value tag or several). */
@@ -95,7 +96,8 @@ export function buildVerifiedCatalog(events, merchantPubkey) {
     if (!d) continue;
     const coord = `${event.kind}:${event.pubkey}:${d}`;
     const existing = newest.get(coord);
-    if (existing && existing.created_at >= event.created_at) continue;
+    if (existing && (existing.created_at > event.created_at ||
+        (existing.created_at === event.created_at && existing.id <= event.id))) continue;
     // Signature last, after the cheap filters, so relay junk costs nothing.
     if (!isSignedEvent(event)) continue;
     newest.set(coord, event);
