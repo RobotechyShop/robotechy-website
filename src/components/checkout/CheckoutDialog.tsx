@@ -31,8 +31,7 @@ type CheckoutStep = 'shipping' | 'payment' | 'confirmation';
 export function CheckoutDialog({ open, onOpenChange }: CheckoutDialogProps) {
   const { user } = useCurrentUser();
   const { totalPrice, currency, totalItems } = useCart();
-  const { options: shippingOptions, isLoading: shippingOptionsLoading } =
-    useCheckoutShippingOptions(open);
+  const shippingQuery = useCheckoutShippingOptions(open);
   const {
     checkoutState,
     submitOrder,
@@ -162,8 +161,10 @@ export function CheckoutDialog({ open, onOpenChange }: CheckoutDialogProps) {
                 isSubmitting={isSubmitting}
                 paymentsUnavailable={paymentsUnavailable}
                 currency={currency}
-                shippingOptions={shippingOptions}
-                optionsLoading={shippingOptionsLoading}
+                shippingOptions={shippingQuery.options}
+                optionsLoading={shippingQuery.isLoading}
+                optionsError={shippingQuery.error}
+                retryOptions={() => void shippingQuery.refetch()}
                 subtotal={totalPrice}
               />
             </div>

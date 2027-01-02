@@ -47,6 +47,8 @@ interface ShippingFormProps {
   shippingOptions: ShippingOptionData[];
   /** True while the real options are still resolving from relays. */
   optionsLoading?: boolean;
+  optionsError?: string;
+  retryOptions?: () => void;
   /** Cart items subtotal, for the subtotal/shipping/total summary row. */
   subtotal?: number;
 }
@@ -58,6 +60,8 @@ export function ShippingForm({
   currency = 'GBP',
   shippingOptions: options,
   optionsLoading = false,
+  optionsError,
+  retryOptions,
   subtotal,
 }: ShippingFormProps) {
   const {
@@ -152,6 +156,13 @@ export function ShippingForm({
         <Label htmlFor="shippingZone">Shipping Method *</Label>
         {optionsLoading ? (
           <Skeleton className="h-10 w-full" data-testid="shipping-options-loading" />
+        ) : optionsError ? (
+          <div role="alert" className="space-y-2 text-sm">
+            <p>{optionsError}</p>
+            <Button type="button" variant="outline" onClick={retryOptions}>
+              Retry postage
+            </Button>
+          </div>
         ) : options.length === 0 ? (
           <p
             role="status"

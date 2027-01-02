@@ -55,5 +55,15 @@ export async function loadCatalog(pool, relays, order, merchantPubkey) {
   if (order.shippingRef && !catalog.shippingOptions.size) {
     throw new Error('Catalog unavailable: no verified shipping options');
   }
+  // A partial response must not permanently cancel an otherwise valid order.
+  // Only retry merchant coordinates, leaving foreign references to pricing.
+  const missingItem = dTags.some((d) => !catalog.listings.has(`${PRODUCT_KIND}:${merchantPubkey}:${d}`));
+  if (missingItem) throw new Error('Catalog unavailable: incomplete ordered listings');
+  if (order.shippingRef?.startsWith(`${SHIPPING_OPTION_KIND}:${merchantPubkey}:`) &&
+      !catalog.shippingOptions.has(order.shippingRef) &&
+      [...catalog.listings.values()].every((listing) =>
+        listing.tags.some(([name, ref]) => name === 'shipping_option' && ref === order.shippingRef))) {
+    throw new Error('Catalog unavailable: missing requested shipping option');
+  }
   return catalog;
 }

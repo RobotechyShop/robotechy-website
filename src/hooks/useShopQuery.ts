@@ -20,6 +20,8 @@ interface ShopQueryOptions<T> {
   staleTime?: number;
   timeoutMs?: number;
   deletionAuthor?: string;
+  /** Checkout must confirm current listings and rates before accepting an order. */
+  liveOnly?: boolean;
 }
 
 /** The verified catalog snapshot, fetched once and shared by every shop query. */
@@ -51,6 +53,7 @@ export function useShopQuery<T>({
   staleTime,
   timeoutMs = SHOP_QUERY_TIMEOUT_MS,
   deletionAuthor = MERCHANT_PUBKEY,
+  liveOnly = false,
 }: ShopQueryOptions<T>) {
   const { nostr } = useNostr();
   const snapshot = useCatalogSnapshot();
@@ -64,7 +67,7 @@ export function useShopQuery<T>({
         // The shop's deletions ride along so the merge below can't resurrect a
         // product the owner deleted after the snapshot was loaded.
         nostr.query([...filters, deletionsFilter], { signal, relays: [...SHOP_RELAYS] }),
-        loadCatalogSnapshot(MERCHANT_PUBKEY),
+        liveOnly ? [] : loadCatalogSnapshot(MERCHANT_PUBKEY),
       ]);
       const deletions = results.filter((e) => e.kind === 5);
       const live = results.filter((e) => e.kind !== 5);
@@ -73,7 +76,7 @@ export function useShopQuery<T>({
       );
     },
     // Typed via a cast: TanStack's NonFunctionGuard<T> can't resolve for a generic T.
-    placeholderData: (snapshot.data?.length
+    placeholderData: (!liveOnly && snapshot.data?.length
       ? () => derive(selectSnapshotEvents(snapshot.data, filters))
       : undefined) as UseQueryOptions<T, Error, T>['placeholderData'],
     enabled,
